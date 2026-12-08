@@ -5,7 +5,8 @@
  *  - 3 pagine: Meteo, Stato moduli stazione (10 sottosistemi), Dettagli sistema stazione/display
  *  - Auto-ritorno automatico a Pagina 1 (Meteo) dopo 60s di permanenza sulle pagine diagnostiche
  *  - Compatibile sia con il report diagnostico esteso (WStation >= 0.5.0) sia con quello storico
- *  - Aggiornamento firmware locale via Wi-Fi con ArduinoOTA (password + mDNS + UI dedicata)
+ *  - Aggiornamento firmware locale via Wi-Fi con ArduinoOTA (password + mDNS)
+ *  - Pagina OTA a schermo intero: percentuale, barra, KB ricevuti, velocita', tempo ed esito
  *  - Zero allocazioni dinamiche String, Hardware WDT sicuro, Auto-Recovery Wi-Fi
  */
 
@@ -13,6 +14,7 @@
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
+#include <Update.h>
 #include <SPI.h>
 #include <time.h>
 #include <math.h>
@@ -228,7 +230,30 @@ ButtonTracker btnBoot = { BTN_BOOT_PIN };
 char     g_mqttClientId[32] = {0};
 uint32_t lastWifiAttemptMs  = 0;
 uint32_t lastMqttAttemptMs  = 0;
-uint8_t  lastOtaShownPct    = 255;
+// Stato della pagina OTA a schermo intero (vedi drawOtaScreen)
+enum OtaPhase : uint8_t {
+  OTA_PHASE_IDLE = 0,
+  OTA_PHASE_RUNNING,
+  OTA_PHASE_DONE,
+  OTA_PHASE_ERROR
+};
+
+struct OtaUiState {
+  uint8_t  phase          = OTA_PHASE_IDLE;
+  bool     isFirmware     = true;    // false = immagine del file system
+  uint8_t  percent        = 0;
+  uint32_t progressBytes  = 0;
+  uint32_t totalBytes     = 0;
+  uint32_t startMs        = 0;
+  uint32_t lastDrawMs     = 0;
+  uint32_t resultSinceMs  = 0;       // Momento in cui e' comparso l'esito (errore)
+  int16_t  lastDrawnPct   = -1;
+  char     errorText[40]  = "";
+};
+
+OtaUiState otaUi;
+const uint32_t OTA_DRAW_MIN_INTERVAL_MS = 300UL;          // Limita i refresh durante il trasferimento
+const uint32_t OTA_ERROR_SCREEN_MS      = 10UL * 1000UL;  // Permanenza della schermata di errore
 
 // Moduli mostrati nella pagina 2 (ordine di visualizzazione e nomi brevi per l'header)
 enum StationModule : uint8_t {
@@ -515,49 +540,174 @@ void refreshDisplayRegisters() {
   sysState.needsRedraw = true;
 }
 
-void drawOtaProgressScreen(uint8_t percent, const char* statusText) {
+// ---------------------------------------------------------------------------
+// Pagina OTA a schermo intero: si apre da sola all'avvio di un aggiornamento
+// (ArduinoOTA.onStart) e mostra percentuale, barra, dati ricevuti, velocita',
+// tempo trascorso/rimanente ed esito finale (completato o errore).
+// ---------------------------------------------------------------------------
+void formatMinSec(uint32_t sec, char* out, size_t len) {
+  if (sec >= 3600UL) {
+    snprintf(out, len, "%lu:%02lu:%02lu", (unsigned long)(sec / 3600UL),
+             (unsigned long)((sec % 3600UL) / 60UL), (unsigned long)(sec % 60UL));
+  } else {
+    snprintf(out, len, "%lu:%02lu", (unsigned long)(sec / 60UL), (unsigned long)(sec % 60UL));
+  }
+}
+
+void drawCenteredUTF8(int16_t y, const char* text) {
+  int16_t w = u8g2.getUTF8Width(text);
+  u8g2.drawUTF8((SCREEN_WIDTH - w) / 2, y, text);
+}
+
+void drawOtaScreen() {
+  const uint32_t now = millis();
+
   u8g2.clearBuffer();
   u8g2.setDrawColor(1);
 
-  u8g2.drawFrame(12, 12, SCREEN_WIDTH - 24, SCREEN_HEIGHT - 24);
-  u8g2.drawFrame(13, 13, SCREEN_WIDTH - 26, SCREEN_HEIGHT - 26);
-
+  // --- Barra del titolo (invertita) ---
+  u8g2.drawBox(0, 0, SCREEN_WIDTH, 40);
+  u8g2.setDrawColor(0);
   u8g2.setFont(u8g2_font_helvB14_tf);
-  const char* title = "AGGIORNAMENTO OTA";
-  int16_t tw = u8g2.getUTF8Width(title);
-  u8g2.drawUTF8((SCREEN_WIDTH - tw) / 2, 62, title);
-
+  u8g2.drawUTF8(12, 28, "AGGIORNAMENTO OTA");
   u8g2.setFont(u8g2_font_helvB10_tf);
-  int16_t sw = u8g2.getUTF8Width(statusText);
-  u8g2.drawUTF8((SCREEN_WIDTH - sw) / 2, 102, statusText);
+  const char* kind = otaUi.isFirmware ? "FIRMWARE" : "FILE SYSTEM";
+  u8g2.drawUTF8(SCREEN_WIDTH - 12 - u8g2.getUTF8Width(kind), 26, kind);
+  u8g2.setDrawColor(1);
 
-  // Barra di avanzamento
-  const int16_t barX = 40;
-  const int16_t barY = 135;
-  const int16_t barW = SCREEN_WIDTH - 80;
-  const int16_t barH = 34;
+  // --- Riga di stato ---
+  char statusBuf[56];
+  if (otaUi.phase == OTA_PHASE_ERROR) {
+    snprintf(statusBuf, sizeof(statusBuf), "ERRORE: %s", otaUi.errorText);
+  } else if (otaUi.phase == OTA_PHASE_DONE) {
+    snprintf(statusBuf, sizeof(statusBuf), "Completato! Riavvio in corso...");
+  } else if (otaUi.percent >= 100) {
+    snprintf(statusBuf, sizeof(statusBuf), "Verifica dell'immagine...");
+  } else {
+    snprintf(statusBuf, sizeof(statusBuf), "Ricezione e scrittura in flash...");
+  }
 
+  u8g2.setFont(u8g2_font_helvB12_tf);
+  int16_t stW = u8g2.getUTF8Width(statusBuf);
+  if (stW > SCREEN_WIDTH - 24) {
+    u8g2.setFont(u8g2_font_helvB10_tf);
+    stW = u8g2.getUTF8Width(statusBuf);
+  }
+  if (otaUi.phase == OTA_PHASE_ERROR) {
+    // Errore evidenziato in un riquadro pieno
+    int16_t boxW = stW + 20;
+    if (boxW > SCREEN_WIDTH - 8) boxW = SCREEN_WIDTH - 8;
+    int16_t boxX = (SCREEN_WIDTH - boxW) / 2;
+    u8g2.drawRBox(boxX, 52, boxW, 26, 3);
+    u8g2.setDrawColor(0);
+    u8g2.drawUTF8((SCREEN_WIDTH - stW) / 2, 70, statusBuf);
+    u8g2.setDrawColor(1);
+  } else {
+    u8g2.drawUTF8((SCREEN_WIDTH - stW) / 2, 70, statusBuf);
+  }
+
+  // --- Percentuale grande ---
+  uint8_t pct = (otaUi.percent > 100) ? 100 : otaUi.percent;
+  char pctBuf[8];
+  snprintf(pctBuf, sizeof(pctBuf), "%u%%", (unsigned)pct);
+  u8g2.setFont(u8g2_font_helvB24_tf);
+  drawCenteredUTF8(126, pctBuf);
+
+  // --- Barra di avanzamento ---
+  const int16_t barX = 24;
+  const int16_t barY = 142;
+  const int16_t barW = SCREEN_WIDTH - 48;
+  const int16_t barH = 36;
   u8g2.drawFrame(barX, barY, barW, barH);
   u8g2.drawFrame(barX + 1, barY + 1, barW - 2, barH - 2);
-
-  if (percent > 100) percent = 100;
-  int16_t fillW = ((barW - 8) * (int16_t)percent) / 100;
+  int16_t fillW = (int16_t)(((int32_t)(barW - 8) * pct) / 100);
   if (fillW > 0) {
     u8g2.drawBox(barX + 4, barY + 4, fillW, barH - 8);
   }
+  // Tacche al 25/50/75% per leggere meglio la barra
+  for (uint8_t q = 1; q <= 3; q++) {
+    int16_t tx = barX + 4 + ((barW - 8) * q) / 4;
+    u8g2.drawVLine(tx, barY + barH + 2, 5);
+  }
 
-  char pctBuf[16];
-  snprintf(pctBuf, sizeof(pctBuf), "%u %%", (unsigned)percent);
-  u8g2.setFont(u8g2_font_helvB18_tf);
-  int16_t pw = u8g2.getUTF8Width(pctBuf);
-  u8g2.drawUTF8((SCREEN_WIDTH - pw) / 2, 212, pctBuf);
+  // --- Dettagli del trasferimento ---
+  uint32_t elapsedMs = ((otaUi.phase == OTA_PHASE_ERROR) ? otaUi.resultSinceMs : now) - otaUi.startMs;
+  if (otaUi.startMs == 0) elapsedMs = 0;
+  uint32_t elapsedSec = elapsedMs / 1000UL;
+  uint32_t speedBps   = (elapsedMs >= 500UL) ? (uint32_t)(((uint64_t)otaUi.progressBytes * 1000ULL) / elapsedMs) : 0;
 
+  char line[48];
+  char tBuf[16];
+  u8g2.setFont(u8g2_font_helvR10_tf);
+
+  if (otaUi.totalBytes > 0) {
+    snprintf(line, sizeof(line), "Dati: %lu / %lu KB",
+             (unsigned long)(otaUi.progressBytes / 1024UL), (unsigned long)(otaUi.totalBytes / 1024UL));
+  } else {
+    snprintf(line, sizeof(line), "Dati: -- KB");
+  }
+  u8g2.drawUTF8(barX, 210, line);
+
+  if (speedBps > 0) {
+    snprintf(line, sizeof(line), "Velocita': %lu KB/s", (unsigned long)(speedBps / 1024UL));
+  } else {
+    snprintf(line, sizeof(line), "Velocita': --");
+  }
+  u8g2.drawUTF8(barX + barW - u8g2.getUTF8Width(line), 210, line);
+
+  formatMinSec(elapsedSec, tBuf, sizeof(tBuf));
+  snprintf(line, sizeof(line), "Trascorso: %s", tBuf);
+  u8g2.drawUTF8(barX, 232, line);
+
+  if (otaUi.phase == OTA_PHASE_RUNNING && speedBps > 0 && otaUi.totalBytes > otaUi.progressBytes) {
+    formatMinSec((otaUi.totalBytes - otaUi.progressBytes) / speedBps, tBuf, sizeof(tBuf));
+    snprintf(line, sizeof(line), "Rimanente: ~%s", tBuf);
+  } else if (otaUi.phase == OTA_PHASE_DONE) {
+    snprintf(line, sizeof(line), "Rimanente: 0:00");
+  } else {
+    snprintf(line, sizeof(line), "Rimanente: --");
+  }
+  u8g2.drawUTF8(barX + barW - u8g2.getUTF8Width(line), 232, line);
+
+  // --- Piede ---
+  u8g2.drawHLine(0, 252, SCREEN_WIDTH);
+  u8g2.drawHLine(0, 253, SCREEN_WIDTH);
   u8g2.setFont(u8g2_font_helvR08_tf);
-  const char* warn = "Non scollegare l'alimentazione durante il riavvio";
-  int16_t ww = u8g2.getUTF8Width(warn);
-  u8g2.drawUTF8((SCREEN_WIDTH - ww) / 2, 255, warn);
+  if (otaUi.phase == OTA_PHASE_ERROR) {
+    uint32_t shown = now - otaUi.resultSinceMs;
+    uint32_t remSec = (shown < OTA_ERROR_SCREEN_MS) ? (OTA_ERROR_SCREEN_MS - shown + 999UL) / 1000UL : 0;
+    snprintf(line, sizeof(line), "Firmware attuale invariato. Ritorno al meteo tra %lus", (unsigned long)remSec);
+    drawCenteredUTF8(272, line);
+    drawCenteredUTF8(290, "Premi un tasto per chiudere subito");
+  } else {
+    drawCenteredUTF8(272, "Non togliere l'alimentazione al display");
+    IPAddress ip = WiFi.localIP();
+    snprintf(line, sizeof(line), "%s.local  (%u.%u.%u.%u)", OTA_HOSTNAME, ip[0], ip[1], ip[2], ip[3]);
+    drawCenteredUTF8(290, line);
+  }
 
   u8g2.sendBuffer();
+  otaUi.lastDrawMs   = millis();
+  otaUi.lastDrawnPct = pct;
+}
+
+const char* otaErrorToText(ota_error_t error) {
+  switch (error) {
+    case OTA_AUTH_ERROR:    return "password OTA errata";
+    case OTA_BEGIN_ERROR:   return "spazio flash insufficiente";
+    case OTA_CONNECT_ERROR: return "connessione non riuscita";
+    case OTA_RECEIVE_ERROR: return "ricezione interrotta";
+    case OTA_END_ERROR:     return "verifica immagine fallita";
+    default:                return "errore sconosciuto";
+  }
+}
+
+// Chiude la schermata di esito errore e torna alla pagina meteo
+void closeOtaScreen() {
+  otaUi.phase = OTA_PHASE_IDLE;
+  sysState.otaInProgress = false;
+  sysState.currentPage   = PAGE_WEATHER;
+  sysState.needsRedraw   = true;
 }
 
 void drawCommonHeader() {
@@ -1002,7 +1152,10 @@ void drawDetailsPage() {
 }
 
 void renderScreen() {
-  if (sysState.otaInProgress) return;
+  if (otaUi.phase != OTA_PHASE_IDLE) {
+    drawOtaScreen();   // La pagina OTA ha la precedenza su tutte le altre
+    return;
+  }
   u8g2.clearBuffer();
   drawCommonHeader();
 
@@ -1204,6 +1357,10 @@ void pollButton(ButtonTracker& btn) {
         btn.pressStartMs   = now;
         btn.longPressFired = false;
       } else if (!btn.longPressFired) {
+        if (otaUi.phase == OTA_PHASE_ERROR) {   // Un tasto chiude subito la schermata di errore OTA
+          closeOtaScreen();
+          return;
+        }
         uint8_t nextP = (sysState.currentPage + 1) % PAGE_COUNT;
         switchToPage(nextP);
       }
@@ -1236,36 +1393,62 @@ void initArduinoOTA() {
   }
 
   ArduinoOTA.onStart([]() {
-    sysState.otaInProgress = true;
-    lastOtaShownPct = 255;
     esp_task_wdt_reset();
-    Serial.println("[OTA] Avvio aggiornamento firmware...");
-    drawOtaProgressScreen(0, "Ricezione pacchetto...");
+    sysState.otaInProgress = true;
+    otaUi.phase         = OTA_PHASE_RUNNING;
+    otaUi.isFirmware    = (ArduinoOTA.getCommand() == U_FLASH);
+    otaUi.percent       = 0;
+    otaUi.progressBytes = 0;
+    otaUi.totalBytes    = 0;
+    otaUi.startMs       = millis();
+    otaUi.lastDrawnPct  = -1;
+    otaUi.errorText[0]  = '\0';
+    Serial.printf("[OTA] Avvio aggiornamento %s...\n", otaUi.isFirmware ? "firmware" : "file system");
+    drawOtaScreen();
   });
 
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
     esp_task_wdt_reset();
     if (total == 0) return;
-    uint8_t pct = (uint8_t)((progress * 100ULL) / total);
-    // Aggiorna il display solo ogni 5% per non rallentare il trasferimento TCP
-    if (pct >= lastOtaShownPct + 5 || pct == 100) {
-      lastOtaShownPct = pct;
-      drawOtaProgressScreen(pct, "Scrittura in Flash...");
+    otaUi.progressBytes = progress;
+    otaUi.totalBytes    = total;
+    uint8_t pct = (uint8_t)(((uint64_t)progress * 100ULL) / total);
+    if (pct > 100) pct = 100;
+    otaUi.percent = pct;
+    // Ridisegna solo se la percentuale e' cambiata e al massimo ogni 300 ms,
+    // per non rallentare il trasferimento TCP (sempre al 100%)
+    bool pctChanged = ((int16_t)pct != otaUi.lastDrawnPct);
+    bool intervalOk = ((uint32_t)(millis() - otaUi.lastDrawMs) >= OTA_DRAW_MIN_INTERVAL_MS);
+    if (pctChanged && (intervalOk || pct == 100)) {
+      drawOtaScreen();
     }
   });
 
   ArduinoOTA.onEnd([]() {
     esp_task_wdt_reset();
+    otaUi.phase         = OTA_PHASE_DONE;
+    otaUi.percent       = 100;
+    if (otaUi.totalBytes > 0) otaUi.progressBytes = otaUi.totalBytes;
     Serial.println("\n[OTA] Completato! Riavvio in corso...");
-    drawOtaProgressScreen(100, "Completato! Riavvio...");
+    drawOtaScreen();
   });
 
   ArduinoOTA.onError([](ota_error_t error) {
-    sysState.otaInProgress = false;
-    sysState.needsRedraw   = true;
-    Serial.printf("[OTA] Errore (%u)!\n", (unsigned)error);
-    drawOtaProgressScreen(0, "Errore OTA! Ripristino...");
-    delay(1500);
+    esp_task_wdt_reset();
+    // Un errore di autenticazione arriva prima di onStart: la pagina si apre comunque
+    if (otaUi.phase == OTA_PHASE_IDLE) {
+      otaUi.isFirmware    = (ArduinoOTA.getCommand() == U_FLASH);
+      otaUi.percent       = 0;
+      otaUi.progressBytes = 0;
+      otaUi.totalBytes    = 0;
+      otaUi.startMs       = 0;
+    }
+    sysState.otaInProgress = true;   // Resta true finche' la schermata di errore e' visibile
+    otaUi.phase         = OTA_PHASE_ERROR;
+    otaUi.resultSinceMs = millis();
+    snprintf(otaUi.errorText, sizeof(otaUi.errorText), "%s", otaErrorToText(error));
+    Serial.printf("[OTA] Errore (%u): %s\n", (unsigned)error, otaUi.errorText);
+    drawOtaScreen();
   });
 
   ArduinoOTA.begin();
@@ -1390,6 +1573,18 @@ void handleMaintenanceAndWatchdogs() {
   }
 }
 
+// Schermata di errore OTA: countdown visibile e chiusura automatica dopo 10s
+void handleOtaErrorScreen() {
+  if (otaUi.phase != OTA_PHASE_ERROR) return;
+  uint32_t now = millis();
+  if ((uint32_t)(now - otaUi.resultSinceMs) >= OTA_ERROR_SCREEN_MS) {
+    Serial.println("[OTA] Chiusura schermata di errore, ritorno a Pagina 1.");
+    closeOtaScreen();
+  } else if ((uint32_t)(now - otaUi.lastDrawMs) >= 1000UL) {
+    sysState.needsRedraw = true;
+  }
+}
+
 // ============================================================================
 // 11. SETUP & LOOP PRINCIPALE
 // ============================================================================
@@ -1456,7 +1651,9 @@ void loop() {
   handleMqtt();
   handleMaintenanceAndWatchdogs();
 
-  if (sysState.needsRedraw && !sysState.otaInProgress) {
+  handleOtaErrorScreen();
+
+  if (sysState.needsRedraw) {
     sysState.needsRedraw = false;
     renderScreen();
   }

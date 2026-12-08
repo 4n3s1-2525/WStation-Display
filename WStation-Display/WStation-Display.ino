@@ -2,7 +2,9 @@
  * @file WDisplay.ino
  * @brief Firmware High-Reliability 24/7 per Waveshare ESP32-S3-RLCD-4.2
  * @details
- *  - Auto-ritorno automatico a Pagina 1 (Meteo) dopo 60s di permanenza su Pagina 2
+ *  - 3 pagine: Meteo, Stato moduli stazione (10 sottosistemi), Dettagli sistema stazione/display
+ *  - Auto-ritorno automatico a Pagina 1 (Meteo) dopo 60s di permanenza sulle pagine diagnostiche
+ *  - Compatibile sia con il report diagnostico esteso (WStation >= 0.5.0) sia con quello storico
  *  - Aggiornamento firmware locale via Wi-Fi con ArduinoOTA (password + mDNS + UI dedicata)
  *  - Zero allocazioni dinamiche String, Hardware WDT sicuro, Auto-Recovery Wi-Fi
  */
@@ -46,13 +48,14 @@ const char* NTP_SERVER_1       = "pool.ntp.org";
 const char* NTP_SERVER_2       = "time.inrim.it";
 
 // Tempistiche (aritmetica unsigned anti-overflow 49.7 giorni)
-const uint32_t PAGE2_AUTO_RETURN_MS        = 60UL * 1000UL;       // Ritorno a Pagina 1 dopo 60s
+const uint32_t PAGE2_AUTO_RETURN_MS        = 60UL * 1000UL;       // Ritorno a Pagina 1 dopo 60s (pagine 2 e 3)
 const uint32_t WIFI_RETRY_INTERVAL_MS      = 10000UL;
 const uint32_t MQTT_RETRY_INTERVAL_MS      = 5000UL;
 const uint32_t STALE_DATA_TIMEOUT_MS       = 35UL * 60UL * 1000UL;
 const uint32_t DISPLAY_REINIT_INTERVAL_MS  = 24UL * 3600UL * 1000UL;
 const uint8_t  WIFI_MAX_FAILS_BEFORE_RESET = 18;
 const uint32_t WDT_TIMEOUT_SECONDS         = 15;
+const uint16_t MQTT_MAX_PAYLOAD            = 2048;                // Report diagnostico esteso ~1 KB
 
 // ============================================================================
 // 2. PINOUT UFFICIALE WAVESHARE ESP32-S3-RLCD-4.2
@@ -90,7 +93,18 @@ const uint32_t WDT_TIMEOUT_SECONDS         = 15;
 enum UiPage : uint8_t {
   PAGE_WEATHER     = 0,
   PAGE_DIAGNOSTICS = 1,
-  PAGE_COUNT       = 2
+  PAGE_DETAILS     = 2,
+  PAGE_COUNT       = 3
+};
+
+// Stato di un sottosistema della stazione (vocabolario: Ok / Avviso / Errore / Standby / Off / N/D)
+enum ModStatus : uint8_t {
+  MS_UNKNOWN = 0,
+  MS_OK,
+  MS_STANDBY,
+  MS_OFF,
+  MS_WARN,
+  MS_ERR
 };
 
 struct ButtonTracker {
@@ -133,19 +147,52 @@ struct WeatherData {
 struct StationHealth {
   bool received                 = false;
   bool parseError               = false;
-  bool shtOk                    = true;
-  bool bmpOk                    = true;
-  bool rtcOk                    = true;
-  bool ethOk                    = true;
-  bool wifiOk                   = true;
-  bool blynkOk                  = true;
+  bool extended                 = false;   // Report esteso (firmware stazione >= 0.5.0)
+  bool isStale                  = false;   // Nessun report recente dalla stazione
+  uint32_t lastRxMillis         = 0;
 
-  char shtRaw[12]               = "--";
-  char bmpRaw[12]               = "--";
-  char rtcRaw[12]               = "--";
-  char ethRaw[12]               = "--";
-  char wifiRaw[12]              = "--";
-  char blynkRaw[12]             = "--";
+  // Stato dei sottosistemi
+  ModStatus sht                 = MS_UNKNOWN;
+  ModStatus bmp                 = MS_UNKNOWN;
+  ModStatus rtc                 = MS_UNKNOWN;
+  ModStatus rtcBattery          = MS_UNKNOWN;
+  ModStatus eth                 = MS_UNKNOWN;
+  ModStatus wifi                = MS_UNKNOWN;
+  ModStatus ntp                 = MS_UNKNOWN;
+  ModStatus blynk               = MS_UNKNOWN;
+  ModStatus pws                 = MS_UNKNOWN;
+  ModStatus rain                = MS_UNKNOWN;
+  ModStatus report              = MS_UNKNOWN;
+
+  // Dettagli (valori negativi / vuoti = non disponibili)
+  int16_t  shtSamples           = -1;
+  int16_t  bmpSamples           = -1;
+  float    rtcTemp              = NAN;
+  int32_t  rainSpikes           = -1;
+  int16_t  ethSpeed             = -1;
+  int16_t  wifiRssi             = 0;      // 0 = non disponibile
+  int16_t  pwsCode              = 0;
+  int32_t  missedReports        = -1;
+  int32_t  safetyResets         = -1;
+  int32_t  cycles               = -1;
+  int32_t  awakeMs              = -1;
+  int32_t  freeHeap             = -1;
+  int16_t  intervalMin          = 0;
+  uint32_t stationEpoch         = 0;      // "ts" (UTC) del report, 0 se assente
+
+  char netIf[8]                 = "--";
+  char ip[16]                   = "";
+  char ntpSync[12]              = "";
+  char fw[12]                   = "--";
+  char resetReason[14]          = "--";
+  char wakeCause[10]            = "--";
+  char stationTime[20]          = "";
+
+  // Riepilogo calcolato localmente
+  uint8_t errorCount            = 0;
+  uint8_t warnCount             = 0;
+  char errorList[64]            = "";
+  char warnList[64]             = "";
   char lastDiagTimestamp[24]    = "Mai ricevuto";
 };
 
@@ -182,6 +229,16 @@ char     g_mqttClientId[32] = {0};
 uint32_t lastWifiAttemptMs  = 0;
 uint32_t lastMqttAttemptMs  = 0;
 uint8_t  lastOtaShownPct    = 255;
+
+// Moduli mostrati nella pagina 2 (ordine di visualizzazione e nomi brevi per l'header)
+enum StationModule : uint8_t {
+  MOD_SHT = 0, MOD_BMP, MOD_RTC, MOD_ETH, MOD_WIFI,
+  MOD_NTP, MOD_BLYNK, MOD_PWS, MOD_RAIN, MOD_REPORT,
+  MOD_COUNT
+};
+const char* const MODULE_SHORT_NAMES[MOD_COUNT] = {
+  "SHT", "BMP", "RTC", "ETH", "WIFI", "NTP", "BLYNK", "PWS", "PLUV", "REPORT"
+};
 
 // ============================================================================
 // 6. FUNZIONI DI TEMPO E VALIDAZIONE
@@ -267,19 +324,123 @@ bool extractValidatedFloat(JsonVariantConst v, float minVal, float maxVal, float
   return true;
 }
 
-bool extractStatusField(JsonVariantConst v, char* rawOut, size_t rawLen) {
-  if (!v.is<const char*>()) {
-    snprintf(rawOut, rawLen, "Mancante");
-    return false;
-  }
-  const char* s = v.as<const char*>();
-  if (s == nullptr || *s == '\0') {
-    snprintf(rawOut, rawLen, "Vuoto");
-    return false;
-  }
+// Converte una stringa di stato della stazione nel relativo enum (case-insensitive)
+ModStatus parseStatusString(const char* s) {
+  if (s == nullptr) return MS_UNKNOWN;
   while (*s == ' ') s++;
-  snprintf(rawOut, rawLen, "%s", s);
-  return (strncasecmp(s, "ok", 2) == 0 && (s[2] == '\0' || s[2] == ' '));
+  if (*s == '\0') return MS_UNKNOWN;
+
+  char buf[16];
+  size_t n = 0;
+  while (s[n] != '\0' && s[n] != ' ' && n < sizeof(buf) - 1) {
+    buf[n] = (char)tolower((unsigned char)s[n]);
+    n++;
+  }
+  buf[n] = '\0';
+
+  if (strcmp(buf, "ok") == 0)                                                  return MS_OK;
+  if (strcmp(buf, "errore") == 0 || strcmp(buf, "error") == 0 ||
+      strcmp(buf, "err") == 0    || strcmp(buf, "ko") == 0)                     return MS_ERR;
+  if (strcmp(buf, "avviso") == 0 || strcmp(buf, "warning") == 0 ||
+      strcmp(buf, "warn") == 0)                                                return MS_WARN;
+  if (strcmp(buf, "standby") == 0 || strcmp(buf, "stby") == 0)                 return MS_STANDBY;
+  if (strcmp(buf, "off") == 0 || strcmp(buf, "disabilitato") == 0 ||
+      strcmp(buf, "disabled") == 0)                                            return MS_OFF;
+  if (strcmp(buf, "n/d") == 0 || strcmp(buf, "na") == 0 ||
+      strcmp(buf, "n/a") == 0 || strcmp(buf, "--") == 0)                        return MS_UNKNOWN;
+  return MS_WARN;  // Valore non riconosciuto: segnalato senza bloccare la UI
+}
+
+// Chiavi storiche: un campo mancante e' considerato errore (comportamento originale).
+// Chiavi nuove: un campo mancante e' "non disponibile" (stazione con firmware precedente).
+ModStatus extractStatus(JsonVariantConst v, bool missingIsError) {
+  if (!v.is<const char*>()) return missingIsError ? MS_ERR : MS_UNKNOWN;
+  ModStatus st = parseStatusString(v.as<const char*>());
+  if (st == MS_UNKNOWN && missingIsError) {
+    const char* raw = v.as<const char*>();
+    if (raw == nullptr || *raw == '\0') return MS_ERR;
+  }
+  return st;
+}
+
+int32_t extractInt(JsonVariantConst v, int32_t fallback) {
+  if (v.is<int>() || v.is<long>() || v.is<unsigned int>() || v.is<unsigned long>()) {
+    return v.as<int32_t>();
+  }
+  if (v.is<float>() || v.is<double>()) {
+    float f = v.as<float>();
+    if (!isnan(f) && !isinf(f)) return (int32_t)lroundf(f);
+  }
+  return fallback;
+}
+
+void extractText(JsonVariantConst v, char* out, size_t outLen, const char* fallback) {
+  const char* s = v.is<const char*>() ? v.as<const char*>() : nullptr;
+  snprintf(out, outLen, "%s", (s != nullptr && *s != '\0') ? s : fallback);
+}
+
+ModStatus worstStatus(ModStatus a, ModStatus b) {
+  return (a > b) ? a : b;  // L'ordine dell'enum va da "migliore" a "peggiore"
+}
+
+ModStatus getModuleStatus(uint8_t mod) {
+  switch (mod) {
+    case MOD_SHT:    return stHealth.sht;
+    case MOD_BMP:    return stHealth.bmp;
+    case MOD_RTC:    return worstStatus(stHealth.rtc, stHealth.rtcBattery == MS_WARN ? MS_WARN : MS_UNKNOWN);
+    case MOD_ETH:    return stHealth.eth;
+    case MOD_WIFI:   return stHealth.wifi;
+    case MOD_NTP:    return stHealth.ntp;
+    case MOD_BLYNK:  return stHealth.blynk;
+    case MOD_PWS:    return stHealth.pws;
+    case MOD_RAIN:   return stHealth.rain;
+    case MOD_REPORT: return stHealth.isStale ? MS_ERR : stHealth.report;
+    default:         return MS_UNKNOWN;
+  }
+}
+
+// Ricalcola elenco errori/avvisi a partire dagli stati dei singoli moduli
+void recomputeHealthSummary() {
+  stHealth.errorCount = 0;
+  stHealth.warnCount  = 0;
+  stHealth.errorList[0] = '\0';
+  stHealth.warnList[0]  = '\0';
+
+  for (uint8_t m = 0; m < MOD_COUNT; m++) {
+    ModStatus st = getModuleStatus(m);
+    char* list = nullptr;
+    size_t len = 0;
+    if (st == MS_ERR) {
+      stHealth.errorCount++;
+      list = stHealth.errorList; len = sizeof(stHealth.errorList);
+    } else if (st == MS_WARN) {
+      stHealth.warnCount++;
+      list = stHealth.warnList; len = sizeof(stHealth.warnList);
+    } else {
+      continue;
+    }
+    size_t used = strlen(list);
+    if (used + strlen(MODULE_SHORT_NAMES[m]) + 3 >= len) continue;
+    if (used > 0) strncat(list, ", ", len - used - 1);
+    strncat(list, MODULE_SHORT_NAMES[m], len - strlen(list) - 1);
+  }
+}
+
+// Mostra al massimo due nomi e poi "+N" per non uscire dall'header
+void formatModuleSummary(const char* prefix, ModStatus wanted, uint8_t total, char* outMsg, size_t outLen) {
+  snprintf(outMsg, outLen, "%s", prefix);
+  uint8_t shown = 0;
+  for (uint8_t m = 0; m < MOD_COUNT && shown < 2; m++) {
+    if (getModuleStatus(m) != wanted) continue;
+    strncat(outMsg, " ", outLen - strlen(outMsg) - 1);
+    strncat(outMsg, MODULE_SHORT_NAMES[m], outLen - strlen(outMsg) - 1);
+    shown++;
+  }
+  if (total > shown) {
+    char extra[8];
+    snprintf(extra, sizeof(extra), " +%u", (unsigned)(total - shown));
+    strncat(outMsg, extra, outLen - strlen(outMsg) - 1);
+  }
 }
 
 bool evaluateTopRightStatus(char* outMsg, size_t outLen) {
@@ -301,21 +462,20 @@ bool evaluateTopRightStatus(char* outMsg, size_t outLen) {
   }
 
   if (stHealth.received) {
-    if (!stHealth.ethOk && !stHealth.wifiOk) {
+    if (stHealth.parseError) {
+      snprintf(outMsg, outLen, "Err: Diag Stazione");
+      return true;
+    }
+    if (stHealth.eth == MS_ERR && (stHealth.wifi == MS_ERR || stHealth.wifi == MS_OFF)) {
       snprintf(outMsg, outLen, "Err: Rete Stazione");
       return true;
     }
-    if (!stHealth.shtOk || !stHealth.bmpOk || !stHealth.rtcOk || !stHealth.blynkOk) {
-      char errList[28] = "Err:";
-      if (!stHealth.shtOk)   strncat(errList, " SHT",   sizeof(errList) - strlen(errList) - 1);
-      if (!stHealth.bmpOk)   strncat(errList, " BMP",   sizeof(errList) - strlen(errList) - 1);
-      if (!stHealth.rtcOk)   strncat(errList, " RTC",   sizeof(errList) - strlen(errList) - 1);
-      if (!stHealth.blynkOk) strncat(errList, " BLYNK", sizeof(errList) - strlen(errList) - 1);
-      snprintf(outMsg, outLen, "%s", errList);
+    if (stHealth.isStale) {
+      snprintf(outMsg, outLen, "Diag non aggiornata");
       return true;
     }
-    if (stHealth.parseError) {
-      snprintf(outMsg, outLen, "Err: Diag Stazione");
+    if (stHealth.errorCount > 0) {
+      formatModuleSummary("Err:", MS_ERR, stHealth.errorCount, outMsg, outLen);
       return true;
     }
   }
@@ -323,6 +483,11 @@ bool evaluateTopRightStatus(char* outMsg, size_t outLen) {
   if (weather.lastPacketHadAnomaly) {
     snprintf(outMsg, outLen, "Dato meteo anomalo");
     return true;
+  }
+
+  if (stHealth.received && stHealth.warnCount > 0) {
+    formatModuleSummary("Avv:", MS_WARN, stHealth.warnCount, outMsg, outLen);
+    return false;
   }
 
   snprintf(outMsg, outLen, "E' tutto ok!");
@@ -402,12 +567,14 @@ void drawCommonHeader() {
   char leftHeader[44];
   if (sysState.currentPage == PAGE_WEATHER) {
     if (weather.hasEverReceived) {
-      snprintf(leftHeader, sizeof(leftHeader), "[1/2] Agg: %s", weather.lastUpdateTimestamp);
+      snprintf(leftHeader, sizeof(leftHeader), "[1/3] Agg: %s", weather.lastUpdateTimestamp);
     } else {
-      snprintf(leftHeader, sizeof(leftHeader), "[1/2] %s", weather.lastUpdateTimestamp);
+      snprintf(leftHeader, sizeof(leftHeader), "[1/3] %s", weather.lastUpdateTimestamp);
     }
+  } else if (sysState.currentPage == PAGE_DIAGNOSTICS) {
+    snprintf(leftHeader, sizeof(leftHeader), "[2/3] STATO STAZIONE");
   } else {
-    snprintf(leftHeader, sizeof(leftHeader), "[2/2] STATO STAZIONE");
+    snprintf(leftHeader, sizeof(leftHeader), "[3/3] DETTAGLI");
   }
   u8g2.drawUTF8(6, 20, leftHeader);
 
@@ -540,135 +707,298 @@ void drawWeatherPage() {
   drawMetricBox(8 + footW + gapX, footY, footW, footH, "PIOGGIA 24H", rainDailyStr);
 }
 
+// Formatta una durata in forma compatta ("45s", "12 min", "3h 05m", "2g 04h")
+void formatDuration(uint32_t sec, char* out, size_t len) {
+  if (sec < 60UL) {
+    snprintf(out, len, "%lus", (unsigned long)sec);
+  } else if (sec < 3600UL) {
+    snprintf(out, len, "%lu min", (unsigned long)(sec / 60UL));
+  } else if (sec < 86400UL) {
+    snprintf(out, len, "%luh %02lum", (unsigned long)(sec / 3600UL), (unsigned long)((sec % 3600UL) / 60UL));
+  } else {
+    snprintf(out, len, "%lug %02luh", (unsigned long)(sec / 86400UL), (unsigned long)((sec % 86400UL) / 3600UL));
+  }
+}
+
+// Eta' dell'ultimo report diagnostico: usa il timestamp della stazione se disponibile
+// (gestisce correttamente i messaggi "retained" vecchi ricevuti all'avvio del display)
+uint32_t getDiagAgeSec() {
+  time_t nowEpoch = 0;
+  if (stHealth.stationEpoch > 0 && isSystemTimeValid(nullptr, &nowEpoch) &&
+      (uint32_t)nowEpoch >= stHealth.stationEpoch) {
+    return (uint32_t)nowEpoch - stHealth.stationEpoch;
+  }
+  return (uint32_t)(millis() - stHealth.lastRxMillis) / 1000UL;
+}
+
+uint32_t getDiagStaleTimeoutMs() {
+  // Almeno 3 cicli di lettura persi (+5 min di tolleranza), mai meno del timeout dati meteo
+  uint32_t byInterval = ((uint32_t)stHealth.intervalMin * 3UL + 5UL) * 60UL * 1000UL;
+  return (byInterval > STALE_DATA_TIMEOUT_MS) ? byInterval : STALE_DATA_TIMEOUT_MS;
+}
+
+void badgeForStatus(ModStatus st, const char*& text, bool& filled, bool& doubleFrame) {
+  filled = false;
+  doubleFrame = true;
+  switch (st) {
+    case MS_OK:      text = "OK";   break;
+    case MS_ERR:     text = "ERR";  filled = true; break;
+    case MS_WARN:    text = "AVV";  filled = true; break;
+    case MS_STANDBY: text = "STBY"; doubleFrame = false; break;
+    case MS_OFF:     text = "OFF";  doubleFrame = false; break;
+    default:         text = "--";   break;
+  }
+}
+
 void drawDiagModuleCard(int16_t x, int16_t y, int16_t w, int16_t h,
-                        const char* moduleTitle, const char* subDesc,
-                        const char* badgeText, uint8_t stateMode) {
+                        const char* moduleTitle, const char* subDesc, ModStatus st) {
   u8g2.setDrawColor(1);
   u8g2.drawFrame(x, y, w, h);
   u8g2.drawFrame(x + 1, y + 1, w - 2, h - 2);
 
   u8g2.setFont(u8g2_font_helvB10_tf);
-  u8g2.drawUTF8(x + 10, y + 21, moduleTitle);
+  u8g2.drawUTF8(x + 8, y + 20, moduleTitle);
 
   u8g2.setFont(u8g2_font_helvR08_tf);
-  u8g2.drawUTF8(x + 10, y + 38, subDesc);
+  u8g2.drawUTF8(x + 8, y + 37, subDesc);
+
+  const char* badgeText;
+  bool filled, doubleFrame;
+  badgeForStatus(st, badgeText, filled, doubleFrame);
 
   u8g2.setFont(u8g2_font_helvB10_tf);
-  int16_t bw = u8g2.getUTF8Width(badgeText) + 16;
-  if (bw < 52) bw = 52;
-  int16_t bx = x + w - bw - 8;
-  int16_t by = y + (h - 24) / 2;
+  const int16_t bh = 22;
+  int16_t bw = u8g2.getUTF8Width(badgeText) + 14;
+  if (bw < 48) bw = 48;
+  int16_t bx = x + w - bw - 7;
+  int16_t by = y + (h - bh) / 2;
+  int16_t tw = u8g2.getUTF8Width(badgeText);
 
-  if (stateMode == 3) {
-    u8g2.setDrawColor(1);
-    u8g2.drawRBox(bx, by, bw, 24, 3);
+  if (filled) {
+    u8g2.drawRBox(bx, by, bw, bh, 3);
     u8g2.setDrawColor(0);
-    int16_t tw = u8g2.getUTF8Width(badgeText);
-    u8g2.drawUTF8(bx + (bw - tw) / 2, by + 17, badgeText);
+    u8g2.drawUTF8(bx + (bw - tw) / 2, by + 16, badgeText);
     u8g2.setDrawColor(1);
   } else {
-    u8g2.setDrawColor(1);
-    u8g2.drawRFrame(bx, by, bw, 24, 3);
-    if (stateMode != 2) {
-      u8g2.drawRFrame(bx + 1, by + 1, bw - 2, 22, 2);
+    u8g2.drawRFrame(bx, by, bw, bh, 3);
+    if (doubleFrame) u8g2.drawRFrame(bx + 1, by + 1, bw - 2, bh - 2, 2);
+    u8g2.drawUTF8(bx + (bw - tw) / 2, by + 16, badgeText);
+  }
+}
+
+// Sottotitolo descrittivo di ogni modulo (max ~20 caratteri per stare nella card)
+void buildModuleSubtitle(uint8_t mod, char* out, size_t len) {
+  ModStatus st = getModuleStatus(mod);
+  switch (mod) {
+    case MOD_SHT:
+      if (stHealth.shtSamples >= 0) snprintf(out, len, "Temp/Umid. %d/5 camp.", stHealth.shtSamples);
+      else snprintf(out, len, "Temp / Umidita'");
+      break;
+    case MOD_BMP:
+      if (stHealth.bmpSamples >= 0) snprintf(out, len, "Pressione %d/5 camp.", stHealth.bmpSamples);
+      else snprintf(out, len, "Pressione Atm.");
+      break;
+    case MOD_RTC:
+      if (stHealth.rtc == MS_ERR)              snprintf(out, len, "Orologio assente");
+      else if (stHealth.rtcBattery == MS_WARN) snprintf(out, len, "Batteria da cambiare");
+      else if (!isnan(stHealth.rtcTemp))       snprintf(out, len, "DS3231 %.1f °C", stHealth.rtcTemp);
+      else                                     snprintf(out, len, "Orologio Hardware");
+      break;
+    case MOD_ETH:
+      if (st == MS_OK && stHealth.ethSpeed > 0) snprintf(out, len, "LAN %d Mbps", stHealth.ethSpeed);
+      else if (st == MS_OK)                     snprintf(out, len, "Rete cablata LAN");
+      else if (stHealth.wifi == MS_OK)          snprintf(out, len, "Guasto (usa WiFi)");
+      else if (st == MS_UNKNOWN)                snprintf(out, len, "Rete cablata LAN");
+      else                                      snprintf(out, len, "Nessun collegamento");
+      break;
+    case MOD_WIFI:
+      if (st == MS_OK && stHealth.wifiRssi != 0) snprintf(out, len, "Attivo %d dBm", stHealth.wifiRssi);
+      else if (st == MS_OK)                      snprintf(out, len, "Rete wireless attiva");
+      else if (st == MS_STANDBY)                 snprintf(out, len, "Riserva (ETH ok)");
+      else if (st == MS_OFF)                     snprintf(out, len, "Non configurato");
+      else if (st == MS_UNKNOWN)                 snprintf(out, len, "Rete Wireless Staz.");
+      else                                       snprintf(out, len, "Connessione fallita");
+      break;
+    case MOD_NTP:
+      if (st == MS_WARN && stHealth.ntpSync[0] != '\0') snprintf(out, len, "Fallito, ult. %.5s", stHealth.ntpSync + 5);
+      else if (st == MS_ERR)                            snprintf(out, len, "Ora non affidabile");
+      else if (strlen(stHealth.ntpSync) == 10)          snprintf(out, len, "Sync %c%c/%c%c",
+                                                                 stHealth.ntpSync[8], stHealth.ntpSync[9],
+                                                                 stHealth.ntpSync[5], stHealth.ntpSync[6]);
+      else                                              snprintf(out, len, "Sincronizz. orario");
+      break;
+    case MOD_BLYNK:
+      snprintf(out, len, "%s", (st == MS_OFF) ? "Disabilitato" : "Cloud + OTA");
+      break;
+    case MOD_PWS:
+      if (st == MS_OFF)                                snprintf(out, len, "Disabilitato");
+      else if (st == MS_ERR && stHealth.pwsCode != 0)  snprintf(out, len, "PWSWeather (%d)", stHealth.pwsCode);
+      else                                             snprintf(out, len, "PWSWeather");
+      break;
+    case MOD_RAIN:
+      if (stHealth.rain == MS_ERR)       snprintf(out, len, "Config. non valida");
+      else if (stHealth.rain == MS_WARN) snprintf(out, len, "Reed bloccato?");
+      else if (stHealth.rainSpikes >= 0) snprintf(out, len, "Disturbi filtr.: %ld", (long)stHealth.rainSpikes);
+      else                               snprintf(out, len, "Pluviometro");
+      break;
+    case MOD_REPORT: {
+      if (!stHealth.received) { snprintf(out, len, "Mai ricevuto"); break; }
+      char age[16];
+      formatDuration(getDiagAgeSec(), age, sizeof(age));
+      if (stHealth.isStale)                snprintf(out, len, "Fermo da %s", age);
+      else if (stHealth.missedReports > 0) snprintf(out, len, "Persi: %ld", (long)stHealth.missedReports);
+      else                                 snprintf(out, len, "Ricevuto %s fa", age);
+      break;
     }
-    int16_t tw = u8g2.getUTF8Width(badgeText);
-    u8g2.drawUTF8(bx + (bw - tw) / 2, by + 17, badgeText);
+    default:
+      out[0] = '\0';
+      break;
   }
 }
 
 void drawDiagnosticsPage() {
+  static const char* const titles[MOD_COUNT] = {
+    "SENSORE SHT", "SENSORE BMP", "MODULO RTC", "ETHERNET", "WI-FI STAZ.",
+    "ORARIO NTP", "CLOUD BLYNK", "PWS WEATHER", "PLUVIOMETRO", "REPORT MQTT"
+  };
   const int16_t colW   = 188;
-  const int16_t cardH  = 50;
+  const int16_t cardH  = 48;
   const int16_t gapX   = 8;
-  const int16_t gapY   = 8;
+  const int16_t gapY   = 4;
   const int16_t startX = 8;
-  const int16_t startY = 38;
+  const int16_t startY = 36;
 
-  bool netRedundantOk = (stHealth.ethOk || stHealth.wifiOk);
+  for (uint8_t m = 0; m < MOD_COUNT; m++) {
+    int16_t col = m % 2;
+    int16_t row = m / 2;
+    char sub[28];
+    buildModuleSubtitle(m, sub, sizeof(sub));
+    ModStatus st = stHealth.received ? getModuleStatus(m) : MS_UNKNOWN;
+    drawDiagModuleCard(startX + col * (colW + gapX), startY + row * (cardH + gapY),
+                       colW, cardH, titles[m], sub, st);
+  }
+}
 
-  uint8_t shtMode   = !stHealth.received ? 0 : (stHealth.shtOk   ? 1 : 3);
-  uint8_t bmpMode   = !stHealth.received ? 0 : (stHealth.bmpOk   ? 1 : 3);
-  uint8_t rtcMode   = !stHealth.received ? 0 : (stHealth.rtcOk   ? 1 : 3);
-  uint8_t blynkMode = !stHealth.received ? 0 : (stHealth.blynkOk ? 1 : 3);
-  uint8_t ethMode   = !stHealth.received ? 0 : (stHealth.ethOk   ? 1 : (netRedundantOk ? 2 : 3));
-  uint8_t wifiMode  = !stHealth.received ? 0 : (stHealth.wifiOk  ? 1 : (netRedundantOk ? 2 : 3));
-
-  const char* shtBadge   = !stHealth.received ? "--" : (stHealth.shtOk   ? "OK" : "ERR");
-  const char* bmpBadge   = !stHealth.received ? "--" : (stHealth.bmpOk   ? "OK" : "ERR");
-  const char* rtcBadge   = !stHealth.received ? "--" : (stHealth.rtcOk   ? "OK" : "ERR");
-  const char* blynkBadge = !stHealth.received ? "--" : (stHealth.blynkOk ? "OK" : "ERR");
-  const char* ethBadge   = !stHealth.received ? "--" : (stHealth.ethOk   ? "OK" : (netRedundantOk ? "STBY" : "ERR"));
-  const char* wifiBadge  = !stHealth.received ? "--" : (stHealth.wifiOk  ? "OK" : (netRedundantOk ? "STBY" : "ERR"));
-
-  drawDiagModuleCard(startX, startY, colW, cardH,
-                     "SENSORE SHT", "Temp / Umidita'", shtBadge, shtMode);
-  drawDiagModuleCard(startX + colW + gapX, startY, colW, cardH,
-                     "SENSORE BMP", "Pressione Atm.", bmpBadge, bmpMode);
-
-  const char* wifiSub = (!stHealth.wifiOk && stHealth.ethOk && stHealth.received)
-                        ? "In errore (Usa ETH)" : "Rete Wireless Staz.";
-  const char* ethSub  = (!stHealth.ethOk && stHealth.wifiOk && stHealth.received)
-                        ? "In errore (Usa WiFi)" : "Rete Cablata LAN";
-
-  drawDiagModuleCard(startX, startY + (cardH + gapY), colW, cardH,
-                     "ETHERNET", ethSub, ethBadge, ethMode);
-  drawDiagModuleCard(startX + colW + gapX, startY + (cardH + gapY), colW, cardH,
-                     "WI-FI STAZ.", wifiSub, wifiBadge, wifiMode);
-
-  drawDiagModuleCard(startX, startY + 2 * (cardH + gapY), colW, cardH,
-                     "MODULO RTC", "Orologio Hardware", rtcBadge, rtcMode);
-  drawDiagModuleCard(startX + colW + gapX, startY + 2 * (cardH + gapY), colW, cardH,
-                     "CLOUD BLYNK", "Telemetria Remota", blynkBadge, blynkMode);
-
-  const int16_t footY = 214;
-  const int16_t footH = 78;
-  const int16_t footW = SCREEN_WIDTH - 16;
-
+void drawPanelHeader(int16_t x, int16_t y, int16_t w, int16_t h, const char* title) {
   u8g2.setDrawColor(1);
-  u8g2.drawFrame(8, footY, footW, footH);
-  u8g2.drawFrame(9, footY + 1, footW - 2, footH - 2);
-
-  u8g2.drawBox(10, footY + 2, footW - 4, 20);
+  u8g2.drawFrame(x, y, w, h);
+  u8g2.drawFrame(x + 1, y + 1, w - 2, h - 2);
+  u8g2.drawBox(x + 2, y + 2, w - 4, 20);
   u8g2.setDrawColor(0);
   u8g2.setFont(u8g2_font_helvB08_tf);
-
-  char diagHeader[68];
-  snprintf(diagHeader, sizeof(diagHeader), "DIAGNOSTICA ESP32 (%s.local) | Diag: %s",
-           OTA_HOSTNAME, stHealth.lastDiagTimestamp);
-  u8g2.drawUTF8(16, footY + 16, diagHeader);
+  u8g2.drawUTF8(x + 8, y + 16, title);
   u8g2.setDrawColor(1);
+}
 
-  char espLine1[76];
+void drawDetailsPage() {
+  const int16_t x = 8;
+  const int16_t w = SCREEN_WIDTH - 16;
+  const int16_t lineH = 14;
+  char line[96];
+
+  // ---- Pannello stazione ----
+  const int16_t stY = 36;
+  const int16_t stH = 156;
+  char title[72];
+  const char* overall = !stHealth.received        ? "N/D"
+                        : stHealth.parseError     ? "JSON non valido"
+                        : stHealth.errorCount > 0 ? "ERRORE"
+                        : stHealth.warnCount > 0  ? "AVVISO"
+                                                  : "OK";
+  snprintf(title, sizeof(title), "STAZIONE METEO | FW %s | Stato: %s", stHealth.fw, overall);
+  drawPanelHeader(x, stY, w, stH, title);
+
+  int16_t ty = stY + 36;
+  u8g2.setFont(u8g2_font_helvR08_tf);
+
+  if (!stHealth.received) {
+    u8g2.drawUTF8(x + 8, ty, "Nessun report diagnostico ricevuto dalla stazione.");
+  } else {
+    char age[16];
+    formatDuration(getDiagAgeSec(), age, sizeof(age));
+    if (stHealth.intervalMin > 0) {
+      snprintf(line, sizeof(line), "Ultimo report: %s (%s fa) | Ciclo ogni %d min",
+               stHealth.stationTime[0] ? stHealth.stationTime : stHealth.lastDiagTimestamp, age, stHealth.intervalMin);
+    } else {
+      snprintf(line, sizeof(line), "Ultimo report: %s (%s fa)", stHealth.lastDiagTimestamp, age);
+    }
+    u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
+
+    if (!stHealth.extended) {
+      u8g2.drawUTF8(x + 8, ty, "Report storico: aggiornare il firmware stazione");
+      ty += lineH;
+      u8g2.drawUTF8(x + 8, ty, "a v0.5.0+ per i dettagli estesi.");
+      ty += lineH;
+    } else {
+      if (stHealth.ethSpeed > 0) {
+        snprintf(line, sizeof(line), "Rete: %s %s (%d Mbps)", stHealth.netIf, stHealth.ip, stHealth.ethSpeed);
+      } else if (stHealth.wifiRssi != 0) {
+        snprintf(line, sizeof(line), "Rete: %s %s (%d dBm)", stHealth.netIf, stHealth.ip, stHealth.wifiRssi);
+      } else {
+        snprintf(line, sizeof(line), "Rete: %s %s", stHealth.netIf, stHealth.ip);
+      }
+      u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
+
+      snprintf(line, sizeof(line), "Ultimo avvio: %s | Risveglio: %s | Cicli: %ld",
+               stHealth.resetReason, stHealth.wakeCause, (long)stHealth.cycles);
+      u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
+
+      snprintf(line, sizeof(line), "Timeout anti-blocco: %ld | Report persi: %ld | Veglia: %.1f s",
+               (long)stHealth.safetyResets, (long)stHealth.missedReports,
+               stHealth.awakeMs >= 0 ? stHealth.awakeMs / 1000.0f : 0.0f);
+      u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
+
+      char rtcT[16];
+      if (!isnan(stHealth.rtcTemp)) snprintf(rtcT, sizeof(rtcT), "%.1f °C", stHealth.rtcTemp);
+      else snprintf(rtcT, sizeof(rtcT), "--");
+      snprintf(line, sizeof(line), "RAM: %ld KB | Temp. scheda (RTC): %s | Disturbi pluv.: %ld",
+               (long)(stHealth.freeHeap >= 0 ? stHealth.freeHeap / 1024 : -1), rtcT, (long)stHealth.rainSpikes);
+      u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
+
+      snprintf(line, sizeof(line), "Campioni SHT/BMP: %d/%d | NTP: %s | PWS HTTP: %d",
+               stHealth.shtSamples, stHealth.bmpSamples,
+               stHealth.ntpSync[0] ? stHealth.ntpSync : "--", stHealth.pwsCode);
+      u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
+    }
+
+    u8g2.setFont(u8g2_font_helvB08_tf);
+    snprintf(line, sizeof(line), "Errori: %s", stHealth.errorCount ? stHealth.errorList : "nessuno");
+    u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
+    snprintf(line, sizeof(line), "Avvisi: %s", stHealth.warnCount ? stHealth.warnList : "nessuno");
+    u8g2.drawUTF8(x + 8, ty, line);
+  }
+
+  // ---- Pannello display ----
+  const int16_t dY = stY + stH + 6;
+  const int16_t dH = SCREEN_HEIGHT - dY - 6;
+  snprintf(title, sizeof(title), "DISPLAY (%s.local)", OTA_HOSTNAME);
+  drawPanelHeader(x, dY, w, dH, title);
+
+  u8g2.setFont(u8g2_font_helvR08_tf);
+  ty = dY + 36;
   if (sysState.wifiConnected) {
     IPAddress ip = WiFi.localIP();
-    snprintf(espLine1, sizeof(espLine1), "IP: %u.%u.%u.%u (%ld dBm) | MQTT: %s",
+    snprintf(line, sizeof(line), "IP: %u.%u.%u.%u (%ld dBm) | MQTT: %s",
              ip[0], ip[1], ip[2], ip[3], (long)WiFi.RSSI(),
              sysState.mqttConnected ? "OK" : "OFFLINE");
   } else {
-    snprintf(espLine1, sizeof(espLine1), "WiFi ESP: DISCONNESSO | MQTT: OFFLINE");
+    snprintf(line, sizeof(line), "WiFi ESP: DISCONNESSO | MQTT: OFFLINE");
   }
-  u8g2.setFont(u8g2_font_helvB08_tf);
-  u8g2.drawUTF8(16, footY + 42, espLine1);
+  u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
 
   uint32_t remSec = 0;
-  uint32_t elapsedP2 = (uint32_t)(millis() - sysState.page2EnteredMs);
-  if (elapsedP2 < PAGE2_AUTO_RETURN_MS) {
-    remSec = (PAGE2_AUTO_RETURN_MS - elapsedP2 + 999UL) / 1000UL;
+  uint32_t elapsedP = (uint32_t)(millis() - sysState.page2EnteredMs);
+  if (elapsedP < PAGE2_AUTO_RETURN_MS) {
+    remSec = (PAGE2_AUTO_RETURN_MS - elapsedP + 999UL) / 1000UL;
   }
+  char up[16];
+  formatDuration(millis() / 1000UL, up, sizeof(up));
+  snprintf(line, sizeof(line), "Uptime: %s | RAM: %luKB | Auto-esc: %lus",
+           up, (unsigned long)(ESP.getFreeHeap() / 1024UL), (unsigned long)remSec);
+  u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
 
-  uint32_t upSec  = millis() / 1000UL;
-  uint32_t upDays = upSec / 86400UL;
-  uint32_t upHrs  = (upSec % 86400UL) / 3600UL;
-  uint32_t upMin  = (upSec % 3600UL) / 60UL;
-  uint32_t freeKb = ESP.getFreeHeap() / 1024UL;
-
-  char espLine2[82];
-  snprintf(espLine2, sizeof(espLine2), "Up: %lug %02luh %02lum | RAM: %luKB | Auto-esc: %lus",
-           (unsigned long)upDays, (unsigned long)upHrs, (unsigned long)upMin,
-           (unsigned long)freeKb, (unsigned long)remSec);
-  u8g2.setFont(u8g2_font_helvR08_tf);
-  u8g2.drawUTF8(16, footY + 64, espLine2);
+  snprintf(line, sizeof(line), "Diag ricevuta: %s", stHealth.lastDiagTimestamp);
+  u8g2.drawUTF8(x + 8, ty, line);
 }
 
 void renderScreen() {
@@ -678,8 +1008,10 @@ void renderScreen() {
 
   if (sysState.currentPage == PAGE_WEATHER) {
     drawWeatherPage();
-  } else {
+  } else if (sysState.currentPage == PAGE_DIAGNOSTICS) {
     drawDiagnosticsPage();
+  } else {
+    drawDetailsPage();
   }
 
   u8g2.sendBuffer();
@@ -747,44 +1079,96 @@ void processWeatherPayload(const byte* payload, unsigned int length) {
 void processStationErrorPayload(const byte* payload, unsigned int length) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload, length);
-  StationHealth prev = stHealth;
+
+  ModStatus prevMods[MOD_COUNT];
+  for (uint8_t m = 0; m < MOD_COUNT; m++) prevMods[m] = getModuleStatus(m);
+  bool prevParseError = stHealth.parseError;
+  bool prevReceived   = stHealth.received;
+
+  stHealth.received     = true;
+  stHealth.lastRxMillis = millis();
+  stHealth.isStale      = false;
 
   if (err || !doc.is<JsonObjectConst>()) {
-    stHealth.received   = true;
-    stHealth.parseError = true;
+    stHealth.parseError   = true;
+    stHealth.stationEpoch = 0;  // L'eta' del report si basa ora sulla ricezione locale
   } else {
     JsonObjectConst root = doc.as<JsonObjectConst>();
-    stHealth.received    = true;
-    stHealth.parseError  = false;
+    stHealth.parseError = false;
+    stHealth.extended   = !root["status"].isNull();
 
-    stHealth.shtOk   = extractStatusField(root["shtstatus"],   stHealth.shtRaw,   sizeof(stHealth.shtRaw));
-    stHealth.bmpOk   = extractStatusField(root["bmpstatus"],   stHealth.bmpRaw,   sizeof(stHealth.bmpRaw));
-    stHealth.rtcOk   = extractStatusField(root["rtcstatus"],   stHealth.rtcRaw,   sizeof(stHealth.rtcRaw));
-    stHealth.ethOk   = extractStatusField(root["ethstatus"],   stHealth.ethRaw,   sizeof(stHealth.ethRaw));
-    stHealth.wifiOk  = extractStatusField(root["wifistatus"],  stHealth.wifiRaw,  sizeof(stHealth.wifiRaw));
-    stHealth.blynkOk = extractStatusField(root["blynkstatus"], stHealth.blynkRaw, sizeof(stHealth.blynkRaw));
+    // Chiavi storiche (presenti in tutte le versioni del firmware stazione)
+    stHealth.sht   = extractStatus(root["shtstatus"],   true);
+    stHealth.bmp   = extractStatus(root["bmpstatus"],   true);
+    stHealth.rtc   = extractStatus(root["rtcstatus"],   true);
+    stHealth.eth   = extractStatus(root["ethstatus"],   true);
+    stHealth.wifi  = extractStatus(root["wifistatus"],  true);
+    stHealth.blynk = extractStatus(root["blynkstatus"], true);
+
+    if (!stHealth.extended) {
+      // Firmware stazione <= 0.4.x: l'interfaccia di rete non usata viene riportata come "Errore"
+      if (stHealth.eth == MS_OK && stHealth.wifi == MS_ERR) stHealth.wifi = MS_STANDBY;
+      if (stHealth.wifi == MS_OK && stHealth.eth == MS_ERR) stHealth.eth = MS_WARN;
+    }
+
+    // Nuovi sottosistemi (firmware stazione >= 0.5.0)
+    stHealth.rtcBattery = extractStatus(root["rtcbattery"],   false);
+    stHealth.ntp        = extractStatus(root["ntpstatus"],    false);
+    stHealth.pws        = extractStatus(root["pwsstatus"],    false);
+    stHealth.rain       = extractStatus(root["rainstatus"],   false);
+    stHealth.report     = stHealth.extended ? extractStatus(root["reportstatus"], false) : MS_OK;
+
+    stHealth.shtSamples    = (int16_t)extractInt(root["shtsamples"], -1);
+    stHealth.bmpSamples    = (int16_t)extractInt(root["bmpsamples"], -1);
+    stHealth.rainSpikes    = extractInt(root["rainspikes"], -1);
+    stHealth.ethSpeed      = (int16_t)extractInt(root["ethspeed"], -1);
+    stHealth.wifiRssi      = (int16_t)extractInt(root["wifirssi"], 0);
+    stHealth.pwsCode       = (int16_t)extractInt(root["pwscode"], 0);
+    stHealth.missedReports = extractInt(root["missedreports"], -1);
+    stHealth.safetyResets  = extractInt(root["safetyresets"], -1);
+    stHealth.cycles        = extractInt(root["cycles"], -1);
+    stHealth.awakeMs       = extractInt(root["awakems"], -1);
+    stHealth.freeHeap      = extractInt(root["freeheap"], -1);
+    stHealth.intervalMin   = (int16_t)extractInt(root["interval"], 0);
+    int32_t ts             = extractInt(root["ts"], 0);
+    stHealth.stationEpoch  = (ts > 1735689600L) ? (uint32_t)ts : 0;
+
+    float rtcT = NAN;
+    stHealth.rtcTemp = extractValidatedFloat(root["rtctemp"], -40.0f, 85.0f, rtcT) ? rtcT : NAN;
+
+    extractText(root["netif"],       stHealth.netIf,       sizeof(stHealth.netIf),       "--");
+    extractText(root["ip"],          stHealth.ip,          sizeof(stHealth.ip),          "");
+    extractText(root["ntpsync"],     stHealth.ntpSync,     sizeof(stHealth.ntpSync),     "");
+    extractText(root["fw"],          stHealth.fw,          sizeof(stHealth.fw),          "--");
+    extractText(root["resetreason"], stHealth.resetReason, sizeof(stHealth.resetReason), "--");
+    extractText(root["wakecause"],   stHealth.wakeCause,   sizeof(stHealth.wakeCause),   "--");
+    extractText(root["time"],        stHealth.stationTime, sizeof(stHealth.stationTime), "");
+    if (strcmp(stHealth.ntpSync, "N/D") == 0) stHealth.ntpSync[0] = '\0';
 
     if (!formatCurrentTimeStr(stHealth.lastDiagTimestamp, sizeof(stHealth.lastDiagTimestamp))) {
       snprintf(stHealth.lastDiagTimestamp, sizeof(stHealth.lastDiagTimestamp), "Ricevuto");
     }
+
+    // Un messaggio "retained" puo' essere vecchio: verifica subito l'eta' reale del report
+    if ((uint64_t)getDiagAgeSec() * 1000ULL >= getDiagStaleTimeoutMs()) {
+      stHealth.isStale = true;
+    }
   }
 
-  bool stateChanged = (prev.received   != stHealth.received)   ||
-                      (prev.parseError != stHealth.parseError) ||
-                      (prev.shtOk      != stHealth.shtOk)      ||
-                      (prev.bmpOk      != stHealth.bmpOk)      ||
-                      (prev.rtcOk      != stHealth.rtcOk)      ||
-                      (prev.ethOk      != stHealth.ethOk)      ||
-                      (prev.wifiOk     != stHealth.wifiOk)     ||
-                      (prev.blynkOk    != stHealth.blynkOk);
+  recomputeHealthSummary();
 
-  if (stateChanged || sysState.currentPage == PAGE_DIAGNOSTICS) {
+  bool stateChanged = (prevReceived != stHealth.received) || (prevParseError != stHealth.parseError);
+  for (uint8_t m = 0; m < MOD_COUNT && !stateChanged; m++) {
+    stateChanged = (prevMods[m] != getModuleStatus(m));
+  }
+
+  if (stateChanged || sysState.currentPage != PAGE_WEATHER) {
     sysState.needsRedraw = true;
   }
 }
 
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
-  if (topic == nullptr || payload == nullptr || length == 0 || length > 1024) return;
+  if (topic == nullptr || payload == nullptr || length == 0 || length > MQTT_MAX_PAYLOAD) return;
   if (strcmp(topic, MQTT_WEATHER_TOPIC) == 0) {
     processWeatherPayload(payload, length);
   } else if (strcmp(topic, MQTT_ERROR_TOPIC) == 0) {
@@ -798,8 +1182,8 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 void switchToPage(uint8_t nextPage) {
   if (sysState.currentPage == nextPage) return;
   sysState.currentPage = nextPage;
-  if (sysState.currentPage == PAGE_DIAGNOSTICS) {
-    sysState.page2EnteredMs = millis();
+  if (sysState.currentPage != PAGE_WEATHER) {
+    sysState.page2EnteredMs = millis();  // Il timer di auto-ritorno riparte ad ogni cambio pagina
   }
   sysState.needsRedraw = true;
 }
@@ -833,9 +1217,9 @@ void pollButton(ButtonTracker& btn) {
 }
 
 void handlePage2AutoReturn() {
-  if (sysState.currentPage != PAGE_DIAGNOSTICS) return;
+  if (sysState.currentPage == PAGE_WEATHER) return;
   if ((uint32_t)(millis() - sysState.page2EnteredMs) >= PAGE2_AUTO_RETURN_MS) {
-    Serial.println("[UI] 60s trascorsi su Pagina 2 -> ritorno automatico a Pagina 1.");
+    Serial.println("[UI] 60s trascorsi su pagina diagnostica -> ritorno automatico a Pagina 1.");
     switchToPage(PAGE_WEATHER);
   }
 }
@@ -985,6 +1369,21 @@ void handleMaintenanceAndWatchdogs() {
     }
   }
 
+  if (stHealth.received && !stHealth.isStale && !stHealth.parseError) {
+    if ((uint64_t)getDiagAgeSec() * 1000ULL >= getDiagStaleTimeoutMs()) {
+      stHealth.isStale = true;
+      recomputeHealthSummary();
+      sysState.needsRedraw = true;
+    }
+  }
+
+  // Aggiornamento periodico delle pagine diagnostiche (eta' report, uptime, countdown auto-ritorno)
+  static uint32_t lastDiagRefreshMs = 0;
+  if (sysState.currentPage != PAGE_WEATHER && (uint32_t)(now - lastDiagRefreshMs) >= 5000UL) {
+    lastDiagRefreshMs = now;
+    sysState.needsRedraw = true;
+  }
+
   if (!sysState.otaInProgress &&
       (uint32_t)(now - sysState.lastDisplayReinitMs) >= DISPLAY_REINIT_INTERVAL_MS) {
     refreshDisplayRegisters();
@@ -1040,7 +1439,7 @@ void setup() {
   mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
   mqttClient.setKeepAlive(60);
   mqttClient.setSocketTimeout(3);
-  mqttClient.setBufferSize(1024);
+  mqttClient.setBufferSize(MQTT_MAX_PAYLOAD + 128);
   mqttClient.setCallback(onMqttMessage);
 
   initHardwareWatchdog();

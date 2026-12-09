@@ -8,6 +8,8 @@
  *  - Aggiornamento firmware locale via Wi-Fi con ArduinoOTA (password + mDNS)
  *  - Pagina OTA a schermo intero: percentuale, barra, KB ricevuti, velocita', tempo ed esito
  *  - Zero allocazioni dinamiche String, Hardware WDT sicuro, Auto-Recovery Wi-Fi
+ *  - Risparmio energetico: CPU a frequenza ridotta, Wi-Fi modem sleep, RLCD in Low Power Mode
+ *    (sospesi automaticamente durante un aggiornamento OTA)
  */
 
 #include <Arduino.h>
@@ -58,6 +60,22 @@ const uint32_t DISPLAY_REINIT_INTERVAL_MS  = 24UL * 3600UL * 1000UL;
 const uint8_t  WIFI_MAX_FAILS_BEFORE_RESET = 18;
 const uint32_t WDT_TIMEOUT_SECONDS         = 15;
 const uint16_t MQTT_MAX_PAYLOAD            = 2048;                // Report diagnostico esteso ~1 KB
+
+// ----------------------------------------------------------------------------
+// Risparmio energetico (l'RLCD e' riflettivo: non ha retroilluminazione ne' touch)
+// ----------------------------------------------------------------------------
+// Frequenza CPU in MHz: 80 / 160 / 240 (240 = default ESP32-S3, nessun risparmio).
+// 80 MHz e' il minimo che mantiene attivo il Wi-Fi ed e' ampiamente sufficiente.
+#define POWER_CPU_FREQ_MHZ        80
+// 1 = Wi-Fi in modem sleep (la radio dorme tra i beacon dell'access point),
+// 0 = radio sempre accesa (comportamento precedente). Disattivato durante l'OTA.
+#define POWER_WIFI_MODEM_SLEEP    1
+// 1 = controller ST7305 in Low Power Mode (refresh del pannello a 1 Hz invece di 32 Hz),
+// 0 = High Power Mode (comportamento precedente). Durante l'OTA si torna in High Power Mode.
+// Un cambio pagina puo' comparire con fino a ~1 s di ritardo.
+#define POWER_LCD_LOW_POWER_MODE  1
+// Pausa a fine loop() in ms (prima 5): meno cicli a vuoto, pulsanti ancora reattivi (< 45 ms)
+#define POWER_LOOP_DELAY_MS       20
 
 // ============================================================================
 // 2. PINOUT UFFICIALE WAVESHARE ESP32-S3-RLCD-4.2
@@ -523,12 +541,37 @@ bool evaluateTopRightStatus(char* outMsg, size_t outLen) {
 // 7. MODULO GRAFICO (INCLUSA SCHERMATA DI AVANZAMENTO OTA)
 // ============================================================================
 
+// Modalita' di alimentazione del controller ST7305: 0x38 = High Power Mode (32 Hz),
+// 0x39 = Low Power Mode (1 Hz). L'inizializzazione U8g2 lascia sempre l'High Power Mode.
+bool g_lcdLowPower = false;
+
+void setLcdLowPowerMode(bool lowPower) {
+  u8x8_t* u8x8 = u8g2.getU8x8();
+  u8x8_cad_StartTransfer(u8x8);
+  u8x8_cad_SendCmd(u8x8, lowPower ? 0x39 : 0x38);
+  u8x8_cad_EndTransfer(u8x8);
+  g_lcdLowPower = lowPower;
+}
+
+// Applica la modalita' del pannello adatta allo stato attuale (OTA = sempre High Power)
+void applyLcdPowerMode() {
+  bool wantLow = (POWER_LCD_LOW_POWER_MODE != 0) && !sysState.otaInProgress;
+  setLcdLowPowerMode(wantLow);
+}
+
+// Applica il modem sleep Wi-Fi adatto allo stato attuale (OTA = radio sempre accesa)
+void applyWifiSleepMode() {
+  bool wantSleep = (POWER_WIFI_MODEM_SLEEP != 0) && !sysState.otaInProgress;
+  WiFi.setSleep(wantSleep);
+}
+
 void initDisplayHardware() {
   if (RLCD_TE_PIN >= 0) pinMode(RLCD_TE_PIN, INPUT);
   SPI.begin(RLCD_SCK_PIN, -1, RLCD_MOSI_PIN, RLCD_CS_PIN);
   u8g2.setBusClock(20000000);
   u8g2.begin();
   u8g2.enableUTF8Print();
+  applyLcdPowerMode();
   sysState.lastDisplayReinitMs = millis();
 }
 
@@ -536,6 +579,7 @@ void refreshDisplayRegisters() {
   Serial.println("[RLCD] Refresh preventivo registri ST7305...");
   u8g2.initDisplay();
   u8g2.setPowerSave(0);
+  applyLcdPowerMode();   // initDisplay() riporta il controller in High Power Mode
   sysState.lastDisplayReinitMs = millis();
   sysState.needsRedraw = true;
 }
@@ -706,6 +750,8 @@ const char* otaErrorToText(ota_error_t error) {
 void closeOtaScreen() {
   otaUi.phase = OTA_PHASE_IDLE;
   sysState.otaInProgress = false;
+  applyLcdPowerMode();     // Ripristina il risparmio energetico sospeso durante l'OTA
+  applyWifiSleepMode();
   sysState.currentPage   = PAGE_WEATHER;
   sysState.needsRedraw   = true;
 }
@@ -1148,6 +1194,12 @@ void drawDetailsPage() {
   u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
 
   snprintf(line, sizeof(line), "Diag ricevuta: %s", stHealth.lastDiagTimestamp);
+  u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
+
+  snprintf(line, sizeof(line), "Risparmio: CPU %lu MHz | WiFi sleep: %s | LCD: %s",
+           (unsigned long)getCpuFrequencyMhz(),
+           (POWER_WIFI_MODEM_SLEEP != 0 && !sysState.otaInProgress) ? "ON" : "OFF",
+           g_lcdLowPower ? "Low Power 1Hz" : "High Power");
   u8g2.drawUTF8(x + 8, ty, line);
 }
 
@@ -1395,6 +1447,8 @@ void initArduinoOTA() {
   ArduinoOTA.onStart([]() {
     esp_task_wdt_reset();
     sysState.otaInProgress = true;
+    applyWifiSleepMode();    // Radio sempre accesa: trasferimento piu' veloce e stabile
+    applyLcdPowerMode();     // Pannello in High Power Mode: avanzamento ben visibile
     otaUi.phase         = OTA_PHASE_RUNNING;
     otaUi.isFirmware    = (ArduinoOTA.getCommand() == U_FLASH);
     otaUi.percent       = 0;
@@ -1444,6 +1498,7 @@ void initArduinoOTA() {
       otaUi.startMs       = 0;
     }
     sysState.otaInProgress = true;   // Resta true finche' la schermata di errore e' visibile
+    applyLcdPowerMode();
     otaUi.phase         = OTA_PHASE_ERROR;
     otaUi.resultSinceMs = millis();
     snprintf(otaUi.errorText, sizeof(otaUi.errorText), "%s", otaErrorToText(error));
@@ -1502,7 +1557,7 @@ void handleWiFiAndNtp() {
         delay(50);
         WiFi.mode(WIFI_STA);
         WiFi.setAutoReconnect(false);
-        WiFi.setSleep(false);
+        applyWifiSleepMode();
       } else {
         WiFi.disconnect();
       }
@@ -1607,6 +1662,8 @@ void initHardwareWatchdog() {
 }
 
 void setup() {
+  // Frequenza ridotta impostata subito, prima di avviare Wi-Fi e periferiche
+  setCpuFrequencyMhz(POWER_CPU_FREQ_MHZ);
   Serial.begin(115200);
   uint32_t t0 = millis();
   while (!Serial && (uint32_t)(millis() - t0) < 1200UL) {
@@ -1627,7 +1684,7 @@ void setup() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);
-  WiFi.setSleep(false);
+  applyWifiSleepMode();
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   lastWifiAttemptMs = millis();
 
@@ -1638,6 +1695,10 @@ void setup() {
   mqttClient.setCallback(onMqttMessage);
 
   initHardwareWatchdog();
+  Serial.printf("[PWR] CPU %lu MHz | WiFi modem sleep %s | RLCD %s\n",
+                (unsigned long)getCpuFrequencyMhz(),
+                POWER_WIFI_MODEM_SLEEP ? "ON" : "OFF",
+                g_lcdLowPower ? "Low Power Mode" : "High Power Mode");
 }
 
 void loop() {
@@ -1658,5 +1719,5 @@ void loop() {
     renderScreen();
   }
 
-  delay(5);
+  delay(POWER_LOOP_DELAY_MS);
 }

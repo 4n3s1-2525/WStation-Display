@@ -1,5 +1,5 @@
 /**
- * @file WDisplay.ino
+ * @file WStation-Display.ino
  * @brief Firmware High-Reliability 24/7 per Waveshare ESP32-S3-RLCD-4.2
  * @details
  *  - 3 pagine: Meteo, Stato moduli stazione (10 sottosistemi), Dettagli sistema stazione/display
@@ -29,18 +29,27 @@
 // ============================================================================
 // 1. CONFIGURAZIONE UTENTE (WI-FI, MQTT, OTA, NTP, TEMPISTICHE)
 // ============================================================================
-const char* WIFI_SSID          = "IL_TUO_WIFI_SSID";
-const char* WIFI_PASS          = "LA_TUA_WIFI_PASSWORD";
+// Credenziali Wi-Fi, MQTT e OTA: copiare secrets.example.h in secrets.h (ignorato da git)
+// e inserire i propri valori. Senza secrets.h si compila con i segnaposto dell'esempio.
+#if __has_include("secrets.h")
+  #include "secrets.h"
+#else
+  #warning "secrets.h non trovato: uso i segnaposto di secrets.example.h"
+  #include "secrets.example.h"
+#endif
 
-const char* MQTT_SERVER        = "192.168.1.100";
-const uint16_t MQTT_PORT       = 1883;
-const char* MQTT_USER          = "mqtt_user";           // "" se non usato
-const char* MQTT_PASS          = "mqtt_password";       // "" se non usato
+const char* WIFI_SSID          = SECRET_WIFI_SSID;
+const char* WIFI_PASS          = SECRET_WIFI_PASS;
+
+const char* MQTT_SERVER        = SECRET_MQTT_SERVER;
+const uint16_t MQTT_PORT       = SECRET_MQTT_PORT;
+const char* MQTT_USER          = SECRET_MQTT_USER;      // "" se non usato
+const char* MQTT_PASS          = SECRET_MQTT_PASS;      // "" se non usato
 const char* MQTT_CLIENT_PREFIX = "ESP32S3_RLCD";
 
 // Configurazione OTA Locale (Arduino IDE -> Strumenti -> Porta -> wdisplay-rlcd.local)
 const char* OTA_HOSTNAME       = "wdisplay-rlcd";
-const char* OTA_PASSWORD       = "CambiaQuestaPasswordOTA!";
+const char* OTA_PASSWORD       = SECRET_OTA_PASSWORD;   // "" = OTA senza password (sconsigliato)
 
 // Topic MQTT sottoscritti
 const char* MQTT_WEATHER_TOPIC = "wstation/data";

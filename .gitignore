@@ -1,0 +1,14 @@
+# Credenziali locali (vedi WStation-Display/secrets.example.h)
+secrets.h
+
+# Build Arduino / PlatformIO
+build/
+*.bin
+*.elf
+*.map
+.pio/
+.vscode/
+
+# File di sistema
+.DS_Store
+Thumbs.db

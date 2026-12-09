@@ -22,3 +22,18 @@ Dalle pagine 2 e 3 il display torna automaticamente alla pagina meteo dopo 60 s.
 Il display è compatibile sia con il report esteso (WStation **>= 0.5.0**) sia con quello storico a 6 chiavi.
 Un report più vecchio di 3 cicli di lettura (minimo 35 minuti) viene segnalato come **"Diag non aggiornata"**,
 anche se ricevuto come messaggio *retained* all'avvio (viene usato il timestamp `ts` della stazione).
+
+## Risparmio energetico
+
+Il pannello RLCD è riflettivo (niente retroilluminazione né touch), quindi il risparmio agisce su CPU, Wi-Fi e controller del display.
+Ogni tecnica si regola con un `#define` in testa al file `.ino`:
+
+| Parametro | Default | Effetto |
+| :--- | :--- | :--- |
+| `POWER_CPU_FREQ_MHZ` | `80` | Frequenza CPU (80/160/240 MHz). 240 = comportamento precedente. |
+| `POWER_WIFI_MODEM_SLEEP` | `1` | Wi-Fi in modem sleep tra i beacon dell'access point. `0` = radio sempre accesa. |
+| `POWER_LCD_LOW_POWER_MODE` | `1` | Controller ST7305 in Low Power Mode (refresh 1 Hz invece di 32 Hz). Un cambio pagina può comparire con ~1 s di ritardo. |
+| `POWER_LOOP_DELAY_MS` | `20` | Pausa a fine `loop()` (prima 5 ms). |
+
+Durante un aggiornamento OTA il modem sleep viene sospeso e il pannello torna in High Power Mode; entrambi vengono ripristinati
+alla chiusura della schermata di errore (dopo un OTA riuscito il display si riavvia). Lo stato attuale è visibile nella pagina 3.

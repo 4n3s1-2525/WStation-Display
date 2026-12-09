@@ -41,7 +41,7 @@ const char* OTA_HOSTNAME       = "wdisplay-rlcd";
 const char* OTA_PASSWORD       = "CambiaQuestaPasswordOTA!";
 
 // Topic MQTT sottoscritti
-const char* MQTT_WEATHER_TOPIC = "homeassistant/weather/outdoor";
+const char* MQTT_WEATHER_TOPIC = "wstation/data";
 const char* MQTT_ERROR_TOPIC   = "wstation/error";
 
 // Fuso orario Italia (CET/CEST automatico)

@@ -827,6 +827,15 @@ void drawMetricBox(int16_t x, int16_t y, int16_t w, int16_t h, const char* title
   u8g2.drawUTF8(textX, textY, value);
 }
 
+// Temperatura percepita (temperatura apparente di Steadman, versione all'ombra
+// senza vento, come usata dal Bureau of Meteorology australiano):
+//   AT = T + 0.33 * e - 4.0   con e = pressione di vapore in hPa
+// La stazione non misura il vento, quindi il termine -0.70 * v e' omesso.
+float computeFeelsLike(float tempC, float rh) {
+  float e = (rh / 100.0f) * 6.105f * expf(17.27f * tempC / (237.7f + tempC));
+  return tempC + 0.33f * e - 4.0f;
+}
+
 void drawWeatherPage() {
   const int16_t centerTopY    = 38;
   const int16_t centerBottomY = 212;
@@ -860,7 +869,7 @@ void drawWeatherPage() {
 
   int16_t totalW      = numW + 6 + unitW;
   int16_t startX      = leftX + (leftW - totalW) / 2;
-  int16_t dewLineY    = centerTopY + centerH - 32;
+  int16_t dewLineY    = centerTopY + centerH - 48;
   int16_t tempAreaTop = centerTopY + 24;
   int16_t tempAreaH   = dewLineY - tempAreaTop;
   int16_t tempBaseY   = tempAreaTop + (tempAreaH + 42) / 2 - 2;
@@ -880,9 +889,20 @@ void drawWeatherPage() {
   } else {
     snprintf(dewStr, sizeof(dewStr), "Dewpoint: --.- °C");
   }
+  char feelStr[32];
+  if (weather.tempOk && weather.humOk) {
+    float fVal = computeFeelsLike(weather.temperature, weather.humidity);
+    if (fabsf(fVal) < 0.05f) fVal = 0.0f;
+    snprintf(feelStr, sizeof(feelStr), "Percepita: %.1f °C", fVal);
+  } else {
+    snprintf(feelStr, sizeof(feelStr), "Percepita: --.- °C");
+  }
+
   u8g2.setFont(u8g2_font_helvB10_tf);
+  int16_t feelW = u8g2.getUTF8Width(feelStr);
+  u8g2.drawUTF8(leftX + (leftW - feelW) / 2, dewLineY + 19, feelStr);
   int16_t dewW = u8g2.getUTF8Width(dewStr);
-  u8g2.drawUTF8(leftX + (leftW - dewW) / 2, dewLineY + 21, dewStr);
+  u8g2.drawUTF8(leftX + (leftW - dewW) / 2, dewLineY + 38, dewStr);
 
   const int16_t rightX = 216;
   const int16_t rightW = 176;
@@ -900,16 +920,16 @@ void drawWeatherPage() {
 
   const int16_t footY = 220;
   const int16_t footH = 72;
-  const int16_t gapX  = 8;
-  const int16_t footW = (SCREEN_WIDTH - 16 - gapX) / 2;
+  // I riquadri inferiori riprendono le stesse colonne di quelli superiori,
+  // cosi' la separazione verticale forma un'unica linea dritta.
 
   char rainStr[24];
   char rainDailyStr[24];
   snprintf(rainStr,      sizeof(rainStr),      weather.rainOk      ? "%.1f mm" : "-.- mm", weather.watermm);
   snprintf(rainDailyStr, sizeof(rainDailyStr), weather.rainDailyOk ? "%.1f mm" : "-.- mm", weather.watermmdaily);
 
-  drawMetricBox(8, footY, footW, footH, weather.rainCardTitle, rainStr);
-  drawMetricBox(8 + footW + gapX, footY, footW, footH, "PIOGGIA 24H", rainDailyStr);
+  drawMetricBox(leftX,  footY, leftW,  footH, weather.rainCardTitle, rainStr);
+  drawMetricBox(rightX, footY, rightW, footH, "PIOGGIA 24H", rainDailyStr);
 }
 
 // Formatta una durata in forma compatta ("45s", "12 min", "3h 05m", "2g 04h")

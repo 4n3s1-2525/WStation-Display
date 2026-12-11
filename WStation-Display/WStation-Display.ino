@@ -10,6 +10,12 @@
  *  - Zero allocazioni dinamiche String, Hardware WDT sicuro, Auto-Recovery Wi-Fi
  *  - Risparmio energetico: CPU a frequenza ridotta, Wi-Fi modem sleep, RLCD in Low Power Mode
  *    (sospesi automaticamente durante un aggiornamento OTA)
+ *  - Batteria 18650: tensione, percentuale e icona di stato; rilevamento dell'alimentazione USB
+ *    (pin di rilevamento opzionale o stima dalla tensione)
+ *  - Modalita' "risparmio energetico" a batteria: deep sleep tra un aggiornamento e l'altro,
+ *    risvegli allineati al ciclo della stazione, immagine mantenuta dal pannello durante il sonno
+ *  - OTA anche a batteria: finestra di aggiornamento da tasto (5 s) o da comando MQTT
+ *  - Stato del display (batteria, alimentazione, modalita') pubblicato via MQTT
  */
 
 #include <Arduino.h>
@@ -25,6 +31,12 @@
 #include <U8g2lib.h>
 #include <esp_task_wdt.h>
 #include <esp_idf_version.h>
+#include <esp_sleep.h>
+#include <esp_system.h>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
+
+#define FW_VERSION "1.1.0"
 
 // ============================================================================
 // 1. CONFIGURAZIONE UTENTE (WI-FI, MQTT, OTA, NTP, TEMPISTICHE)
@@ -54,6 +66,16 @@ const char* OTA_PASSWORD       = SECRET_OTA_PASSWORD;   // "" = OTA senza passwo
 // Topic MQTT sottoscritti
 const char* MQTT_WEATHER_TOPIC = "wstation/data";
 const char* MQTT_ERROR_TOPIC   = "wstation/error";
+// Topic del display: stato pubblicato (retained) e comandi ricevuti
+// Comando "ota" (retained) su MQTT_CMD_TOPIC = apre la finestra di aggiornamento al prossimo risveglio
+const char* MQTT_STATUS_TOPIC  = "wdisplay/status";
+const char* MQTT_CMD_TOPIC     = "wdisplay/cmd";
+
+// IP statico opzionale (velocizza la connessione a ogni risveglio a batteria). "" = DHCP.
+const char* STATIC_IP          = "";   // es. "192.168.1.50"
+const char* STATIC_GATEWAY     = "";   // es. "192.168.1.1"
+const char* STATIC_SUBNET      = "255.255.255.0";
+const char* STATIC_DNS         = "";   // "" = usa il gateway
 
 // Fuso orario Italia (CET/CEST automatico)
 const char* NTP_TIMEZONE       = "CET-1CEST,M3.5.0/2,M10.5.0/3";
@@ -86,6 +108,37 @@ const uint16_t MQTT_MAX_PAYLOAD            = 2048;                // Report diag
 // Pausa a fine loop() in ms (prima 5): meno cicli a vuoto, pulsanti ancora reattivi (< 45 ms)
 #define POWER_LOOP_DELAY_MS       20
 
+// ----------------------------------------------------------------------------
+// Batteria e modalita' "risparmio energetico" (vedi README, sezione Batteria)
+// ----------------------------------------------------------------------------
+// Politica: 0 = automatica (risparmio solo a batteria), 1 = sempre acceso (come prima),
+//           2 = sempre in risparmio (anche con l'USB collegata, se c'e' la batteria)
+#define POWER_MODE_POLICY            0
+// Pin che legge la presenza dell'USB tramite un partitore da VBUS (vedi README). -1 = non montato:
+// la presenza dell'USB viene stimata dalla tensione della batteria.
+#define POWER_USB_SENSE_PIN          -1
+// Ogni quanto si risveglia a batteria per aggiornare i dati (la stazione pubblica ogni ~10 min)
+#define BATTERY_WAKE_INTERVAL_MIN    10
+// Di notte si aggiorna meno spesso (0 = disattivato). Fascia oraria [inizio, fine) in ora locale.
+#define BATTERY_NIGHT_INTERVAL_MIN   30
+#define BATTERY_NIGHT_START_HOUR     23
+#define BATTERY_NIGHT_END_HOUR       6
+// 1 = risvegli allineati all'orario di pubblicazione della stazione (dati sempre freschi)
+#define BATTERY_SYNC_TO_STATION      1
+// Dopo un tasto il display resta sveglio e navigabile per questo tempo, poi torna a dormire
+#define BATTERY_INTERACTIVE_SEC      60
+// Durata della finestra OTA (tasto premuto 5 s o comando MQTT "ota")
+#define OTA_WINDOW_MIN               10
+// Soglie batteria (tensione misurata a riposo, cella Li-ion 18650)
+#define BATT_LOW_PCT                 20     // sotto questa soglia i risvegli si diradano (x2)
+#define BATT_ALERT_PCT               10     // avviso "Batteria scarica" nell'header
+#define BATT_CRITICAL_MV             3300   // sotto: schermata "Batteria esaurita" e niente Wi-Fi
+#define BATT_CRITICAL_CHECK_MIN      60     // controllo periodico mentre la batteria e' esaurita
+// Taratura della lettura: rapporto del partitore sulla scheda (1:3) e correzione fine
+// (es. multimetro 3.95 V e display 3.91 V -> 3.95 / 3.91 = 1.010)
+#define BATT_DIVIDER_RATIO           3.0f
+#define BATT_CALIBRATION             1.000f
+
 // ============================================================================
 // 2. PINOUT UFFICIALE WAVESHARE ESP32-S3-RLCD-4.2
 // ============================================================================
@@ -98,6 +151,8 @@ const uint16_t MQTT_MAX_PAYLOAD            = 2048;                // Report diag
 
 #define BTN_KEY_PIN     18
 #define BTN_BOOT_PIN    0
+
+#define BATT_ADC_PIN    4       // BAT_ADC: batteria tramite il partitore 1:3 gia' presente sulla scheda
 
 #define SCREEN_WIDTH    400
 #define SCREEN_HEIGHT   300
@@ -141,8 +196,14 @@ struct ButtonTracker {
   bool     stableState    = HIGH;
   bool     lastRawState   = HIGH;
   bool     longPressFired = false;
+  bool     veryLongFired  = false;   // Pressione di 5 s (finestra OTA)
+  bool     ignoreRelease  = false;   // Pressione che ha risvegliato il display: gia' gestita
   uint32_t lastDebounceMs = 0;
   uint32_t pressStartMs   = 0;
+
+  // Costruttore esplicito: il core esp32 2.x (C++11) non accetta l'inizializzazione aggregata
+  // di una struct con valori di default
+  ButtonTracker(uint8_t p) : pin(p) {}
 };
 
 struct WeatherData {
@@ -239,6 +300,76 @@ struct SystemState {
   uint32_t lastDisplayReinitMs  = 0;
 };
 
+// ----------------------------------------------------------------------------
+// Alimentazione: sorgente, modalita' di funzionamento e stato della batteria
+// ----------------------------------------------------------------------------
+enum PowerSource : uint8_t {
+  PSRC_UNKNOWN = 0,     // Avvio a freddo senza pin di rilevamento: ancora da capire
+  PSRC_USB,             // USB collegata con batteria (in carica o carica)
+  PSRC_USB_NO_BATT,     // USB collegata senza batteria
+  PSRC_BATTERY          // Solo batteria
+};
+
+enum RunMode : uint8_t {
+  RUN_CONTINUOUS = 0,   // Sempre acceso (comportamento storico)
+  RUN_ECO               // Risparmio energetico: deep sleep tra i risvegli
+};
+
+struct PowerState {
+  uint16_t mv              = 0;     // Tensione batteria filtrata (mV)
+  uint8_t  pct             = 0;     // Carica stimata (%)
+  uint8_t  source          = PSRC_UNKNOWN;
+  uint8_t  runMode         = RUN_CONTINUOUS;
+  bool     critical        = false; // Batteria esaurita: niente Wi-Fi, solo schermata di avviso
+  uint32_t lastSampleMs    = 0;
+  // Storico per stimare l'USB senza pin dedicato (campioni ogni 10 s e ogni 20 min)
+  uint16_t shortRing[12]   = {0};
+  uint8_t  shortCount      = 0;
+  uint8_t  shortIdx        = 0;
+  uint8_t  riseStreak      = 0;
+  uint8_t  dropStreak      = 0;
+  uint16_t longRing[10]    = {0};
+  uint8_t  longCount       = 0;
+  uint32_t lastLongMs      = 0;
+  bool     statusDirty     = true;  // Stato da ripubblicare su MQTT
+};
+
+// Dati conservati nella RTC memory: sopravvivono al deep sleep e ai riavvii software
+// (non allo spegnimento). Servono a ridisegnare subito l'ultima schermata al risveglio.
+#define RTC_STATE_MAGIC      0x57445302UL
+#define RTC_WEATHER_MAX      512
+#define RTC_DIAG_MAX         1600
+
+struct RtcState {
+  uint32_t magic;
+  uint32_t size;
+  uint32_t wakeCount;            // Risvegli dal deep sleep
+  uint16_t wakesSinceFullInit;   // Risvegli dall'ultima inizializzazione completa del pannello
+  uint16_t refBattMv;            // Tensione a radio spenta prima del sonno (rileva la carica)
+  uint8_t  powerSource;
+  uint8_t  runMode;
+  uint8_t  displayReady;         // Il pannello mostra un'immagine valida
+  uint8_t  wifiValid;
+  uint8_t  wifiChannel;
+  uint8_t  wifiBssid[6];
+  uint8_t  wifiFailStreak;       // Risvegli consecutivi senza Wi-Fi
+  uint8_t  hasPrevRain;
+  uint32_t lastNtpEpoch;
+  uint32_t lastSleepSec;
+  // Ultimo messaggio meteo
+  uint32_t weatherHash;
+  uint32_t weatherChangeEpoch;   // Quando il dato e' cambiato l'ultima volta (UTC, 0 = ignoto)
+  uint32_t prevRainEpoch;
+  char     rainTitle[28];
+  uint16_t weatherLen;
+  uint8_t  weatherPayload[RTC_WEATHER_MAX];
+  // Ultimo report diagnostico
+  uint32_t diagHash;
+  uint32_t diagRxEpoch;
+  uint16_t diagLen;
+  uint8_t  diagPayload[RTC_DIAG_MAX];
+};
+
 // ============================================================================
 // 5. ISTANZE GLOBALI
 // ============================================================================
@@ -257,6 +388,44 @@ ButtonTracker btnBoot = { BTN_BOOT_PIN };
 char     g_mqttClientId[32] = {0};
 uint32_t lastWifiAttemptMs  = 0;
 uint32_t lastMqttAttemptMs  = 0;
+
+RTC_NOINIT_ATTR RtcState rtcState;
+PowerState power;
+
+esp_reset_reason_t       g_resetReason   = ESP_RST_UNKNOWN;
+esp_sleep_wakeup_cause_t g_wakeCause     = ESP_SLEEP_WAKEUP_UNDEFINED;
+bool     g_fromDeepSleep         = false;
+uint16_t g_bootRestMv            = 0;      // Tensione a riposo misurata all'avvio, radio spenta
+bool     g_interactive           = false;  // Risveglio/uso con i tasti: il display resta sveglio
+uint32_t g_lastUserActivityMs    = 0;
+uint32_t g_wakeStartMs           = 0;
+bool     g_wifiFastAttempt       = false;  // Connessione rapida (canale e BSSID memorizzati)
+bool     g_ntpStartedThisBoot    = false;
+bool     g_firstWeatherSinceConn = true;   // Il primo messaggio dopo la connessione e' "retained"
+bool     g_firstDiagSinceConn    = true;
+bool     g_rxWeatherThisWake     = false;
+bool     g_rxDiagThisWake        = false;
+uint32_t g_mqttSubscribedMs      = 0;
+bool     g_cmdClearPending       = false;  // Comando MQTT eseguito: da cancellare (retained vuoto)
+uint32_t g_lastStatusPublishMs   = 0;
+bool     g_otaWindowActive       = false;
+uint32_t g_otaWindowUntilMs      = 0;
+
+const uint32_t BATT_SAMPLE_INTERVAL_MS   = 10UL * 1000UL;
+const uint32_t BATT_LONG_SAMPLE_MS       = 20UL * 60UL * 1000UL;
+const uint16_t BATT_ABSENT_MV            = 2500;  // Sotto: nessuna batteria inserita
+const uint16_t BATT_USB_HOLD_MV          = 4180;  // Sopra: il caricatore tiene la cella a 4.2 V
+const uint16_t BATT_CHARGE_RISE_MV       = 25;    // Aumento a riposo tra due risvegli = in carica
+const uint16_t BATT_RELAX_MARGIN_MV      = 20;    // Recupero della cella dopo un periodo sotto carico
+const uint16_t BATT_UNPLUG_DROP_MV       = 40;    // Calo improvviso = USB scollegata
+const uint16_t BATT_SLOW_DECLINE_MV      = 15;    // Calo costante in 3 ore = a batteria
+const uint32_t ECO_MAX_AWAKE_MS          = 15000UL;  // Risveglio senza tasti: tempo massimo acceso
+const uint32_t ECO_RETAINED_WAIT_MS      = 1500UL;   // Attesa dei messaggi retained dopo la subscribe
+const uint32_t ECO_WIFI_RETRY_MS         = 5000UL;
+const uint32_t ECO_NTP_RESYNC_SEC        = 3600UL;
+const uint32_t ECO_SYNC_MARGIN_SEC       = 40UL;     // Ritardo rispetto alla pubblicazione della stazione
+const uint16_t ECO_FULL_DISPLAY_INIT_WAKES = 144;    // Reinizializzazione completa del pannello (~1 giorno)
+const uint32_t STATUS_PUBLISH_INTERVAL_MS = 5UL * 60UL * 1000UL;
 // Stato della pagina OTA a schermo intero (vedi drawOtaScreen)
 enum OtaPhase : uint8_t {
   OTA_PHASE_IDLE = 0,
@@ -496,6 +665,10 @@ void formatModuleSummary(const char* prefix, ModStatus wanted, uint8_t total, ch
 }
 
 bool evaluateTopRightStatus(char* outMsg, size_t outLen) {
+  if (power.source == PSRC_BATTERY && power.pct <= BATT_ALERT_PCT) {
+    snprintf(outMsg, outLen, "Batteria scarica");
+    return true;
+  }
   if (!sysState.wifiConnected) {
     snprintf(outMsg, outLen, "WiFi ESP assente");
     return true;
@@ -546,6 +719,170 @@ bool evaluateTopRightStatus(char* outMsg, size_t outLen) {
   return false;
 }
 
+// Formatta un istante UTC in ora locale "gg/mm hh:mm"
+void formatEpochShort(uint32_t epoch, char* out, size_t len) {
+  time_t t = (time_t)epoch;
+  struct tm ti;
+  localtime_r(&t, &ti);
+  snprintf(out, len, "%02d/%02d %02d:%02d", ti.tm_mday, ti.tm_mon + 1, ti.tm_hour, ti.tm_min);
+}
+
+// Hash FNV-1a: riconosce un messaggio "retained" gia' visto prima del sonno
+uint32_t fnv1aHash(const uint8_t* data, size_t len) {
+  uint32_t h = 2166136261UL;
+  for (size_t i = 0; i < len; i++) {
+    h ^= data[i];
+    h *= 16777619UL;
+  }
+  return h;
+}
+
+// ============================================================================
+// 6b. BATTERIA: LETTURA, PERCENTUALE, STATO RTC
+// ============================================================================
+bool rtcStateValid() {
+  return rtcState.magic == RTC_STATE_MAGIC && rtcState.size == sizeof(RtcState);
+}
+
+void initRtcState() {
+  // Allo spegnimento la RTC memory contiene valori casuali: si azzera sempre dopo un power-on
+  bool powerOn = (g_resetReason == ESP_RST_POWERON || g_resetReason == ESP_RST_BROWNOUT);
+  if (powerOn || !rtcStateValid()) {
+    memset(&rtcState, 0, sizeof(rtcState));
+    rtcState.magic = RTC_STATE_MAGIC;
+    rtcState.size  = sizeof(RtcState);
+  }
+  if (rtcState.weatherLen > RTC_WEATHER_MAX) rtcState.weatherLen = 0;
+  if (rtcState.diagLen > RTC_DIAG_MAX)       rtcState.diagLen = 0;
+  rtcState.rainTitle[sizeof(rtcState.rainTitle) - 1] = '\0';
+}
+
+// Una lettura: media di 8 campioni calibrati, convertita alla tensione della cella
+uint16_t readBatteryOnce() {
+  uint32_t acc = 0;
+  for (uint8_t i = 0; i < 8; i++) {
+    acc += analogReadMilliVolts(BATT_ADC_PIN);
+  }
+  float mv = ((float)acc / 8.0f) * BATT_DIVIDER_RATIO * BATT_CALIBRATION;
+  if (mv < 0.0f) mv = 0.0f;
+  if (mv > 6000.0f) mv = 6000.0f;
+  return (uint16_t)lroundf(mv);
+}
+
+// Mediana di 9 letture distanziate: scarta i picchi di assorbimento della radio Wi-Fi
+uint16_t readBatteryMv() {
+  uint16_t v[9];
+  for (uint8_t i = 0; i < 9; i++) {
+    v[i] = readBatteryOnce();
+    delayMicroseconds(400);
+  }
+  for (uint8_t i = 1; i < 9; i++) {
+    uint16_t key = v[i];
+    int8_t j = i - 1;
+    while (j >= 0 && v[j] > key) { v[j + 1] = v[j]; j--; }
+    v[j + 1] = key;
+  }
+  return v[4];
+}
+
+// Curva di scarica tipica di una cella Li-ion 18650 a basso assorbimento
+uint8_t batteryPercentFromMv(uint16_t mv) {
+  static const uint16_t MV[]  = { 3300, 3450, 3610, 3690, 3710, 3730, 3750, 3770, 3790, 3800, 3820,
+                                  3840, 3850, 3870, 3910, 3950, 3980, 4020, 4080, 4110, 4150, 4180 };
+  static const uint8_t  PCT[] = {    0,    2,    5,   10,   15,   20,   25,   30,   35,   40,   45,
+                                    50,   55,   60,   65,   70,   75,   80,   85,   90,   95,  100 };
+  const uint8_t n = sizeof(MV) / sizeof(MV[0]);
+  if (mv <= MV[0]) return 0;
+  if (mv >= MV[n - 1]) return 100;
+  for (uint8_t i = 1; i < n; i++) {
+    if (mv <= MV[i]) {
+      uint32_t span = MV[i] - MV[i - 1];
+      uint32_t pos  = mv - MV[i - 1];
+      return (uint8_t)(PCT[i - 1] + ((PCT[i] - PCT[i - 1]) * pos + span / 2) / span);
+    }
+  }
+  return 100;
+}
+
+bool batteryPresent()  { return power.source != PSRC_USB_NO_BATT && power.mv >= BATT_ABSENT_MV; }
+bool onExternalPower() { return power.source == PSRC_USB || power.source == PSRC_USB_NO_BATT; }
+
+const char* powerSourceText() {
+  switch (power.source) {
+    case PSRC_USB:         return (power.mv >= BATT_USB_HOLD_MV || power.pct >= 99) ? "USB (carica)" : "USB (in carica)";
+    case PSRC_USB_NO_BATT: return "USB (senza batteria)";
+    case PSRC_BATTERY:     return "batteria";
+    default:               return "da rilevare";
+  }
+}
+
+const char* powerSourceKey() {
+  switch (power.source) {
+    case PSRC_USB:         return "usb";
+    case PSRC_USB_NO_BATT: return "usb_no_battery";
+    case PSRC_BATTERY:     return "battery";
+    default:               return "unknown";
+  }
+}
+
+bool usbSensePresent() {
+#if POWER_USB_SENSE_PIN >= 0
+  return digitalRead(POWER_USB_SENSE_PIN) == HIGH;
+#else
+  return false;
+#endif
+}
+
+// Modalita' di funzionamento in base alla politica configurata e alla sorgente
+uint8_t decideRunMode(uint8_t source) {
+  if (POWER_MODE_POLICY == 1) return RUN_CONTINUOUS;
+  if (POWER_MODE_POLICY == 2) return (source == PSRC_USB_NO_BATT) ? RUN_CONTINUOUS : RUN_ECO;
+  return (source == PSRC_BATTERY) ? RUN_ECO : RUN_CONTINUOUS;
+}
+
+// Prima misura all'avvio, a radio spenta: decide sorgente e modalita' di funzionamento
+void initPowerSource() {
+  analogReadResolution(12);
+  uint16_t mv = readBatteryMv();
+  g_bootRestMv = mv;
+  power.mv  = mv;
+  power.pct = batteryPercentFromMv(mv);
+
+  uint8_t src = PSRC_UNKNOWN;
+#if POWER_USB_SENSE_PIN >= 0
+  if (usbSensePresent()) src = (mv < BATT_ABSENT_MV) ? PSRC_USB_NO_BATT : PSRC_USB;
+  else                   src = PSRC_BATTERY;
+#else
+  bool rtcOk = rtcStateValid() && rtcState.powerSource != PSRC_UNKNOWN;
+  if (mv < BATT_ABSENT_MV) {
+    src = PSRC_USB_NO_BATT;                     // Senza batteria si e' accesi solo grazie all'USB
+  } else if (g_fromDeepSleep && rtcOk) {
+    // Riferimento = minima tensione a riposo dei risvegli precedenti: se sale, sta caricando
+    bool rising = rtcState.refBattMv > 0 && mv >= rtcState.refBattMv + BATT_CHARGE_RISE_MV;
+    // Appena scollegata, una cella carica resta sopra 4.18 V per un po': la soglia assoluta
+    // vale solo se prima non si era gia' a batteria
+    bool holding = (rtcState.powerSource != PSRC_BATTERY) && mv >= BATT_USB_HOLD_MV;
+    src = (rising || holding) ? PSRC_USB : PSRC_BATTERY;
+  } else if (mv >= BATT_USB_HOLD_MV) {
+    src = PSRC_USB;                             // Il caricatore tiene la cella a fine carica
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
+  } else if (g_resetReason == ESP_RST_USB) {
+    src = PSRC_USB;                             // Riavvio dopo una programmazione via USB
+#endif
+  } else if (rtcOk) {
+    src = rtcState.powerSource;                 // Riavvio software (es. dopo un OTA): come prima
+  } else {
+    src = PSRC_UNKNOWN;                         // Avvio a freddo: si osserva la tensione
+  }
+#endif
+  power.source  = src;
+  power.runMode = decideRunMode(src);
+  power.critical = (src == PSRC_BATTERY) && (mv < BATT_CRITICAL_MV);
+  power.lastSampleMs = millis();
+  Serial.printf("[PWR] Batteria %u mV (%u%%) | Alimentazione: %s | Modalita': %s\n",
+                mv, power.pct, powerSourceText(), power.runMode == RUN_ECO ? "risparmio" : "continua");
+}
+
 // ============================================================================
 // 7. MODULO GRAFICO (INCLUSA SCHERMATA DI AVANZAMENTO OTA)
 // ============================================================================
@@ -570,15 +907,26 @@ void applyLcdPowerMode() {
 
 // Applica il modem sleep Wi-Fi adatto allo stato attuale (OTA = radio sempre accesa)
 void applyWifiSleepMode() {
-  bool wantSleep = (POWER_WIFI_MODEM_SLEEP != 0) && !sysState.otaInProgress;
+  // Anche con la finestra OTA aperta la radio resta accesa: Arduino IDE trova subito il display
+  bool wantSleep = (POWER_WIFI_MODEM_SLEEP != 0) && !sysState.otaInProgress && !g_otaWindowActive;
   WiFi.setSleep(wantSleep);
 }
 
-void initDisplayHardware() {
+// keepImage = true al risveglio dal deep sleep: niente reset ne' cancellazione del pannello,
+// che durante il sonno ha continuato a mostrare l'ultima immagine (CS e RST tenuti alti).
+void initDisplayHardware(bool keepImage) {
   if (RLCD_TE_PIN >= 0) pinMode(RLCD_TE_PIN, INPUT);
   SPI.begin(RLCD_SCK_PIN, -1, RLCD_MOSI_PIN, RLCD_CS_PIN);
   u8g2.setBusClock(20000000);
-  u8g2.begin();
+  if (keepImage) {
+    u8x8_t* u8x8 = u8g2.getU8x8();
+    u8x8_gpio_Init(u8x8);   // Solo direzione dei pin (RST resta alto)
+    u8x8_cad_Init(u8x8);    // Solo inizializzazione del bus SPI
+    rtcState.wakesSinceFullInit++;
+  } else {
+    u8g2.begin();
+    rtcState.wakesSinceFullInit = 0;
+  }
   u8g2.enableUTF8Print();
   applyLcdPowerMode();
   sysState.lastDisplayReinitMs = millis();
@@ -689,7 +1037,7 @@ void drawOtaScreen() {
   uint32_t elapsedSec = elapsedMs / 1000UL;
   uint32_t speedBps   = (elapsedMs >= 500UL) ? (uint32_t)(((uint64_t)otaUi.progressBytes * 1000ULL) / elapsedMs) : 0;
 
-  char line[48];
+  char line[64];
   char tBuf[16];
   u8g2.setFont(u8g2_font_helvR10_tf);
 
@@ -765,6 +1113,149 @@ void closeOtaScreen() {
   sysState.needsRedraw   = true;
 }
 
+// Fulmine (alimentazione USB) 9x15 px
+void drawBolt(int16_t x, int16_t y) {
+  u8g2.drawTriangle(x + 8, y,     x,     y + 9, x + 5, y + 9);
+  u8g2.drawTriangle(x + 3, y + 6, x + 8, y + 6, x,     y + 15);
+  u8g2.drawBox(x + 3, y + 6, 3, 4);
+}
+
+// Icona batteria 24x12 (+ polo) con riempimento proporzionale, percentuale e fulmine se in USB.
+// Disegna verso sinistra a partire da rightX; restituisce la larghezza occupata.
+int16_t drawPowerIndicator(int16_t rightX, int16_t baseY) {
+  u8g2.setDrawColor(1);
+  u8g2.setFont(u8g2_font_helvB10_tf);
+  const int16_t bodyW = 28, bodyH = 14;
+  int16_t top = baseY - 13;
+
+  if (!batteryPresent()) {
+    // Solo USB: fulmine + scritta
+    const char* t = "USB";
+    int16_t tw = u8g2.getUTF8Width(t);
+    u8g2.drawUTF8(rightX - tw, baseY, t);
+    drawBolt(rightX - tw - 13, top - 1);
+    return tw + 13;
+  }
+
+  int16_t bodyX = rightX - 2 - bodyW;
+  u8g2.drawFrame(bodyX, top, bodyW, bodyH);
+  u8g2.drawBox(bodyX + bodyW, top + 4, 2, bodyH - 8);
+  uint8_t pct = power.pct > 100 ? 100 : power.pct;
+  int16_t fillW = (int16_t)(((int32_t)(bodyW - 4) * pct + 50) / 100);
+  if (pct > 0 && fillW < 1) fillW = 1;
+  if (fillW > 0) u8g2.drawBox(bodyX + 2, top + 2, fillW, bodyH - 4);
+
+  char pctBuf[8];
+  snprintf(pctBuf, sizeof(pctBuf), "%u%%", (unsigned)pct);
+  int16_t tw = u8g2.getUTF8Width(pctBuf);
+  int16_t textX = bodyX - 4 - tw;
+  u8g2.drawUTF8(textX, baseY, pctBuf);
+
+  int16_t used = rightX - textX;
+  if (onExternalPower()) {
+    drawBolt(textX - 13, top - 1);
+    used += 13;
+  }
+  return used;
+}
+
+// Barra del titolo invertita usata dalle schermate a pagina intera
+void drawTitleBar(const char* title, const char* rightText) {
+  u8g2.setDrawColor(1);
+  u8g2.drawBox(0, 0, SCREEN_WIDTH, 40);
+  u8g2.setDrawColor(0);
+  u8g2.setFont(u8g2_font_helvB14_tf);
+  u8g2.drawUTF8(12, 28, title);
+  if (rightText != nullptr && rightText[0] != '\0') {
+    u8g2.setFont(u8g2_font_helvB10_tf);
+    u8g2.drawUTF8(SCREEN_WIDTH - 12 - u8g2.getUTF8Width(rightText), 26, rightText);
+  }
+  u8g2.setDrawColor(1);
+}
+
+// Finestra OTA aperta (tasto 5 s o comando MQTT): il display resta sveglio in attesa di Arduino IDE
+void drawOtaWindowScreen() {
+  u8g2.clearBuffer();
+  char line[64];
+  char batt[24];
+  if (batteryPresent()) snprintf(batt, sizeof(batt), "BATT %u%%", (unsigned)power.pct);
+  else                  snprintf(batt, sizeof(batt), "USB");
+  drawTitleBar("PRONTO PER L'OTA", batt);
+
+  u8g2.setFont(u8g2_font_helvB12_tf);
+  drawCenteredUTF8(68, "In attesa del firmware da Arduino IDE");
+
+  uint32_t now = millis();
+  uint32_t remSec = ((int32_t)(g_otaWindowUntilMs - now) > 0) ? (g_otaWindowUntilMs - now + 999UL) / 1000UL : 0;
+  char tBuf[16];
+  formatMinSec(remSec, tBuf, sizeof(tBuf));
+  u8g2.setFont(u8g2_font_helvB24_tf);
+  drawCenteredUTF8(122, tBuf);
+  u8g2.setFont(u8g2_font_helvR10_tf);
+  drawCenteredUTF8(142, "tempo rimanente");
+
+  u8g2.setFont(u8g2_font_helvB10_tf);
+  snprintf(line, sizeof(line), "Strumenti > Porta > %s", OTA_HOSTNAME);
+  drawCenteredUTF8(178, line);
+  u8g2.setFont(u8g2_font_helvR10_tf);
+  if (sysState.wifiConnected) {
+    IPAddress ip = WiFi.localIP();
+    snprintf(line, sizeof(line), "%s.local  (%u.%u.%u.%u)", OTA_HOSTNAME, ip[0], ip[1], ip[2], ip[3]);
+  } else {
+    snprintf(line, sizeof(line), "Connessione al Wi-Fi in corso...");
+  }
+  drawCenteredUTF8(200, line);
+
+  if (power.source == PSRC_BATTERY && power.pct < BATT_LOW_PCT) {
+    u8g2.setFont(u8g2_font_helvB10_tf);
+    drawCenteredUTF8(228, "Batteria bassa: collega l'USB prima di aggiornare");
+  } else if (power.source == PSRC_BATTERY) {
+    u8g2.setFont(u8g2_font_helvR10_tf);
+    snprintf(line, sizeof(line), "A batteria: %u%% (%.2f V)", (unsigned)power.pct, power.mv / 1000.0f);
+    drawCenteredUTF8(228, line);
+  }
+
+  u8g2.drawHLine(0, 252, SCREEN_WIDTH);
+  u8g2.drawHLine(0, 253, SCREEN_WIDTH);
+  u8g2.setFont(u8g2_font_helvR08_tf);
+  drawCenteredUTF8(272, "La finestra si allunga da sola durante un aggiornamento");
+  drawCenteredUTF8(290, "Premi un tasto per chiuderla");
+  u8g2.sendBuffer();
+}
+
+// Batteria esaurita: Wi-Fi spento, controllo periodico finche' non si collega l'USB
+void drawCriticalBatteryScreen() {
+  u8g2.clearBuffer();
+  char line[64];
+  drawTitleBar("BATTERIA ESAURITA", "");
+
+  // Batteria vuota grande al centro
+  const int16_t bx = 130, by = 62, bw = 130, bh = 60;
+  u8g2.drawFrame(bx, by, bw, bh);
+  u8g2.drawFrame(bx + 1, by + 1, bw - 2, bh - 2);
+  u8g2.drawBox(bx + bw, by + 18, 8, bh - 36);
+  u8g2.drawBox(bx + 6, by + 6, 6, bh - 12);
+
+  u8g2.setFont(u8g2_font_helvB14_tf);
+  drawCenteredUTF8(158, "Collega il cavo USB-C");
+  u8g2.setFont(u8g2_font_helvR10_tf);
+  snprintf(line, sizeof(line), "Tensione batteria: %.2f V", power.mv / 1000.0f);
+  drawCenteredUTF8(184, line);
+  drawCenteredUTF8(204, "Aggiornamenti sospesi per proteggere la batteria.");
+  if (weather.hasEverReceived) {
+    snprintf(line, sizeof(line), "Ultimi dati meteo: %s", weather.lastUpdateTimestamp);
+    drawCenteredUTF8(224, line);
+  }
+
+  u8g2.drawHLine(0, 252, SCREEN_WIDTH);
+  u8g2.drawHLine(0, 253, SCREEN_WIDTH);
+  u8g2.setFont(u8g2_font_helvR08_tf);
+  snprintf(line, sizeof(line), "Nuovo controllo tra %d min o alla pressione di un tasto", BATT_CRITICAL_CHECK_MIN);
+  drawCenteredUTF8(272, line);
+  drawCenteredUTF8(290, "Con l'USB collegata il display riparte da solo");
+  u8g2.sendBuffer();
+}
+
 void drawCommonHeader() {
   u8g2.setDrawColor(1);
   u8g2.setFont(u8g2_font_helvB10_tf);
@@ -783,13 +1274,18 @@ void drawCommonHeader() {
   }
   u8g2.drawUTF8(6, 20, leftHeader);
 
+  // Indicatore di alimentazione all'estrema destra, stato a sinistra dell'indicatore
+  int16_t powerW = drawPowerIndicator(SCREEN_WIDTH - 6, 20);
+  int16_t rightEdge = SCREEN_WIDTH - 6 - powerW - 8;
+  u8g2.setFont(u8g2_font_helvB10_tf);
+
   char statusMsg[32];
   bool isAlert = evaluateTopRightStatus(statusMsg, sizeof(statusMsg));
 
   int16_t statusW = u8g2.getUTF8Width(statusMsg);
   if (isAlert) {
     int16_t boxW = statusW + 14;
-    int16_t boxX = SCREEN_WIDTH - 6 - boxW;
+    int16_t boxX = rightEdge - boxW;
     u8g2.setDrawColor(1);
     u8g2.drawRBox(boxX, 4, boxW, 22, 3);
     u8g2.setDrawColor(0);
@@ -797,7 +1293,7 @@ void drawCommonHeader() {
     u8g2.setDrawColor(1);
   } else {
     u8g2.setDrawColor(1);
-    u8g2.drawUTF8(SCREEN_WIDTH - 8 - statusW, 20, statusMsg);
+    u8g2.drawUTF8(rightEdge - 2 - statusW, 20, statusMsg);
   }
 
   u8g2.drawHLine(0, 29, SCREEN_WIDTH);
@@ -1200,7 +1696,8 @@ void drawDetailsPage() {
   drawPanelHeader(x, dY, w, dH, title);
 
   u8g2.setFont(u8g2_font_helvR08_tf);
-  ty = dY + 36;
+  ty = dY + 34;
+  const int16_t dLineH = 13;   // 5 righe nel pannello del display
   if (sysState.wifiConnected) {
     IPAddress ip = WiFi.localIP();
     snprintf(line, sizeof(line), "IP: %u.%u.%u.%u (%ld dBm) | MQTT: %s",
@@ -1209,7 +1706,7 @@ void drawDetailsPage() {
   } else {
     snprintf(line, sizeof(line), "WiFi ESP: DISCONNESSO | MQTT: OFFLINE");
   }
-  u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
+  u8g2.drawUTF8(x + 8, ty, line); ty += dLineH;
 
   uint32_t remSec = 0;
   uint32_t elapsedP = (uint32_t)(millis() - sysState.page2EnteredMs);
@@ -1220,21 +1717,43 @@ void drawDetailsPage() {
   formatDuration(millis() / 1000UL, up, sizeof(up));
   snprintf(line, sizeof(line), "Uptime: %s | RAM: %luKB | Auto-esc: %lus",
            up, (unsigned long)(ESP.getFreeHeap() / 1024UL), (unsigned long)remSec);
-  u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
+  u8g2.drawUTF8(x + 8, ty, line); ty += dLineH;
 
   snprintf(line, sizeof(line), "Diag ricevuta: %s", stHealth.lastDiagTimestamp);
-  u8g2.drawUTF8(x + 8, ty, line); ty += lineH;
+  u8g2.drawUTF8(x + 8, ty, line); ty += dLineH;
 
   snprintf(line, sizeof(line), "Risparmio: CPU %lu MHz | WiFi sleep: %s | LCD: %s",
            (unsigned long)getCpuFrequencyMhz(),
-           (POWER_WIFI_MODEM_SLEEP != 0 && !sysState.otaInProgress) ? "ON" : "OFF",
+           (POWER_WIFI_MODEM_SLEEP != 0 && !sysState.otaInProgress && !g_otaWindowActive) ? "ON" : "OFF",
            g_lcdLowPower ? "Low Power 1Hz" : "High Power");
+  u8g2.drawUTF8(x + 8, ty, line); ty += dLineH;
+
+  char modeBuf[40];
+  if (power.runMode == RUN_ECO) {
+    snprintf(modeBuf, sizeof(modeBuf), "Risparmio (risvegli: %lu)", (unsigned long)rtcState.wakeCount);
+  } else {
+    snprintf(modeBuf, sizeof(modeBuf), "Sempre acceso");
+  }
+  if (batteryPresent()) {
+    snprintf(line, sizeof(line), "Batteria: %.2f V %u%% | Alim.: %s | Modo: %s",
+             power.mv / 1000.0f, (unsigned)power.pct, powerSourceText(), modeBuf);
+  } else {
+    snprintf(line, sizeof(line), "Batteria: assente | Alim.: %s | Modo: %s", powerSourceText(), modeBuf);
+  }
   u8g2.drawUTF8(x + 8, ty, line);
 }
 
 void renderScreen() {
   if (otaUi.phase != OTA_PHASE_IDLE) {
     drawOtaScreen();   // La pagina OTA ha la precedenza su tutte le altre
+    return;
+  }
+  if (power.critical) {
+    drawCriticalBatteryScreen();
+    return;
+  }
+  if (g_otaWindowActive) {
+    drawOtaWindowScreen();
     return;
   }
   u8g2.clearBuffer();
@@ -1254,7 +1773,52 @@ void renderScreen() {
 // ============================================================================
 // 8. PARSING MQTT PROTETTO
 // ============================================================================
-void processWeatherPayload(const byte* payload, unsigned int length) {
+// Stato temporale del dato meteo ripreso dalla RTC memory (messaggio gia' visto prima del sonno):
+// orario dell'ultimo cambiamento, eta' per il controllo "non aggiornato" e titolo della pioggia.
+void applyStoredWeatherTiming() {
+  time_t nowEpoch = 0;
+  bool timeOk = isSystemTimeValid(nullptr, &nowEpoch);
+
+  weather.hasPrevRainRx    = (rtcState.hasPrevRain != 0);
+  weather.prevRainEpoch    = (time_t)rtcState.prevRainEpoch;
+  weather.prevRainRxMillis = millis();
+  snprintf(weather.rainCardTitle, sizeof(weather.rainCardTitle), "%s",
+           rtcState.rainTitle[0] ? rtcState.rainTitle : "PIOGGIA");
+
+  uint32_t changed = rtcState.weatherChangeEpoch;
+  if (changed > 0 && timeOk && (uint32_t)nowEpoch >= changed) {
+    uint32_t ageSec = (uint32_t)nowEpoch - changed;
+    if (ageSec > 30UL * 86400UL) ageSec = 30UL * 86400UL;
+    weather.lastRxMillis = millis() - ageSec * 1000UL;   // Aritmetica unsigned: l'eta' resta corretta
+    weather.isStale      = ((uint64_t)ageSec * 1000ULL >= STALE_DATA_TIMEOUT_MS);
+    formatEpochShort(changed, weather.lastUpdateTimestamp, sizeof(weather.lastUpdateTimestamp));
+  } else {
+    weather.lastRxMillis = millis();
+    weather.isStale      = false;
+    snprintf(weather.lastUpdateTimestamp, sizeof(weather.lastUpdateTimestamp), "Agg. ricevuto");
+  }
+  sysState.waitingNtpSync = false;   // L'orario del dato non va sostituito con quello attuale
+}
+
+// Salva nella RTC memory l'ultimo messaggio meteo nuovo (per il ridisegno al risveglio)
+void storeWeatherInRtc(const byte* payload, unsigned int length, uint32_t hash) {
+  time_t nowEpoch = 0;
+  bool timeOk = isSystemTimeValid(nullptr, &nowEpoch);
+  if (length <= RTC_WEATHER_MAX) {
+    memcpy(rtcState.weatherPayload, payload, length);
+    rtcState.weatherLen = (uint16_t)length;
+  } else {
+    rtcState.weatherLen = 0;
+  }
+  rtcState.weatherHash        = hash;
+  rtcState.weatherChangeEpoch = timeOk ? (uint32_t)nowEpoch : 0;
+  rtcState.hasPrevRain        = weather.hasPrevRainRx ? 1 : 0;
+  rtcState.prevRainEpoch      = (uint32_t)weather.prevRainEpoch;
+  snprintf(rtcState.rainTitle, sizeof(rtcState.rainTitle), "%s", weather.rainCardTitle);
+}
+
+// restored = true: messaggio ripreso dalla RTC memory all'avvio
+void processWeatherPayload(const byte* payload, unsigned int length, bool restored) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload, length);
 
@@ -1294,23 +1858,35 @@ void processWeatherPayload(const byte* payload, unsigned int length) {
     weather.watermmdaily = val; weather.rainDailyOk = true; anyValid = true;
   } else { weather.rainDailyOk = false; anyInvalid = true; }
 
-  uint32_t nowMs = millis();
-  if (currentRainValid) {
-    updateRainIntervalTitle(nowMs);
-  }
+  // Il primo messaggio dopo ogni connessione MQTT e' quello "retained": se coincide con quello
+  // gia' visto prima del sonno non e' un dato nuovo e mantiene l'orario originale.
+  uint32_t hash = fnv1aHash(payload, length);
+  bool sameAsStored = (rtcState.weatherLen > 0 && rtcState.weatherHash == hash);
+  bool oldCopy = restored || (g_firstWeatherSinceConn && sameAsStored);
+  if (!restored) g_firstWeatherSinceConn = false;
 
+  uint32_t nowMs = millis();
   if (anyValid) {
     weather.hasEverReceived = true;
-    weather.isStale         = false;
-    weather.lastRxMillis    = nowMs;
-    captureWeatherTimestamp();
+    if (oldCopy) {
+      applyStoredWeatherTiming();
+    } else {
+      if (currentRainValid) {
+        updateRainIntervalTitle(nowMs);
+      }
+      weather.isStale      = false;
+      weather.lastRxMillis = nowMs;
+      captureWeatherTimestamp();
+      storeWeatherInRtc(payload, length, hash);
+    }
   }
 
   weather.lastPacketHadAnomaly = anyInvalid;
   sysState.needsRedraw         = true;
 }
 
-void processStationErrorPayload(const byte* payload, unsigned int length) {
+// restored = true: report ripreso dalla RTC memory all'avvio
+void processStationErrorPayload(const byte* payload, unsigned int length, bool restored) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, payload, length);
 
@@ -1319,8 +1895,34 @@ void processStationErrorPayload(const byte* payload, unsigned int length) {
   bool prevParseError = stHealth.parseError;
   bool prevReceived   = stHealth.received;
 
+  // Report gia' visto prima del sonno (ripreso dalla RTC o di nuovo "retained"): conta l'ora
+  // di ricezione originale, non quella attuale
+  uint32_t hash = fnv1aHash(payload, length);
+  bool sameAsStored = (rtcState.diagLen > 0 && rtcState.diagHash == hash);
+  bool oldCopy = restored || (g_firstDiagSinceConn && sameAsStored);
+  if (!restored) g_firstDiagSinceConn = false;
+
+  time_t nowEpoch = 0;
+  bool timeOk = isSystemTimeValid(nullptr, &nowEpoch);
+  uint32_t rxAgeSec = 0;
+  bool haveRxEpoch = oldCopy && rtcState.diagRxEpoch > 0 && timeOk && (uint32_t)nowEpoch >= rtcState.diagRxEpoch;
+  if (haveRxEpoch) {
+    rxAgeSec = (uint32_t)nowEpoch - rtcState.diagRxEpoch;
+    if (rxAgeSec > 30UL * 86400UL) rxAgeSec = 30UL * 86400UL;
+  }
+  if (!oldCopy) {
+    if (length <= RTC_DIAG_MAX) {
+      memcpy(rtcState.diagPayload, payload, length);
+      rtcState.diagLen = (uint16_t)length;
+    } else {
+      rtcState.diagLen = 0;
+    }
+    rtcState.diagHash    = hash;
+    rtcState.diagRxEpoch = timeOk ? (uint32_t)nowEpoch : 0;
+  }
+
   stHealth.received     = true;
-  stHealth.lastRxMillis = millis();
+  stHealth.lastRxMillis = millis() - rxAgeSec * 1000UL;
   stHealth.isStale      = false;
 
   if (err || !doc.is<JsonObjectConst>()) {
@@ -1379,7 +1981,9 @@ void processStationErrorPayload(const byte* payload, unsigned int length) {
     extractText(root["time"],        stHealth.stationTime, sizeof(stHealth.stationTime), "");
     if (strcmp(stHealth.ntpSync, "N/D") == 0) stHealth.ntpSync[0] = '\0';
 
-    if (!formatCurrentTimeStr(stHealth.lastDiagTimestamp, sizeof(stHealth.lastDiagTimestamp))) {
+    if (haveRxEpoch) {
+      formatEpochShort(rtcState.diagRxEpoch, stHealth.lastDiagTimestamp, sizeof(stHealth.lastDiagTimestamp));
+    } else if (!formatCurrentTimeStr(stHealth.lastDiagTimestamp, sizeof(stHealth.lastDiagTimestamp))) {
       snprintf(stHealth.lastDiagTimestamp, sizeof(stHealth.lastDiagTimestamp), "Ricevuto");
     }
 
@@ -1401,12 +2005,52 @@ void processStationErrorPayload(const byte* payload, unsigned int length) {
   }
 }
 
+// Comandi per il display (topic MQTT_CMD_TOPIC). Pubblicati "retained" arrivano anche quando
+// il display dorme: vengono eseguiti al risveglio successivo e poi cancellati.
+void processCommandPayload(const byte* payload, unsigned int length) {
+  char cmd[16];
+  unsigned int n = 0;
+  for (unsigned int i = 0; i < length && n < sizeof(cmd) - 1; i++) {
+    char c = (char)payload[i];
+    if (c == ' ' || c == '\r' || c == '\n' || c == '"') continue;
+    cmd[n++] = (char)tolower((unsigned char)c);
+  }
+  cmd[n] = '\0';
+  if (n == 0) return;
+
+  Serial.printf("[MQTT] Comando ricevuto: %s\n", cmd);
+  if (strcmp(cmd, "ota") == 0) {
+    openOtaWindow();
+  } else {
+    Serial.println("[MQTT] Comando sconosciuto (validi: ota)");
+  }
+  g_cmdClearPending = true;
+}
+
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   if (topic == nullptr || payload == nullptr || length == 0 || length > MQTT_MAX_PAYLOAD) return;
   if (strcmp(topic, MQTT_WEATHER_TOPIC) == 0) {
-    processWeatherPayload(payload, length);
+    processWeatherPayload(payload, length, false);
+    g_rxWeatherThisWake = true;
   } else if (strcmp(topic, MQTT_ERROR_TOPIC) == 0) {
-    processStationErrorPayload(payload, length);
+    processStationErrorPayload(payload, length, false);
+    g_rxDiagThisWake = true;
+  } else if (strcmp(topic, MQTT_CMD_TOPIC) == 0) {
+    processCommandPayload(payload, length);
+  }
+}
+
+// All'avvio ridisegna subito l'ultimo stato noto, senza aspettare Wi-Fi e MQTT
+void restoreFromRtc() {
+  if (rtcState.weatherLen > 0) {
+    processWeatherPayload(rtcState.weatherPayload, rtcState.weatherLen, true);
+  }
+  if (rtcState.diagLen > 0) {
+    processStationErrorPayload(rtcState.diagPayload, rtcState.diagLen, true);
+  }
+  if (rtcState.weatherLen > 0 || rtcState.diagLen > 0) {
+    Serial.printf("[RTC] Ripristinati dati meteo (%u B) e diagnostica (%u B)\n",
+                  rtcState.weatherLen, rtcState.diagLen);
   }
 }
 
@@ -1434,28 +2078,63 @@ void pollButton(ButtonTracker& btn) {
   if ((uint32_t)(now - btn.lastDebounceMs) >= 45UL) {
     if (raw != btn.stableState) {
       btn.stableState = raw;
+      noteUserActivity();
       if (btn.stableState == LOW) {
         btn.pressStartMs   = now;
         btn.longPressFired = false;
+        btn.veryLongFired  = false;
+        btn.ignoreRelease  = false;
+      } else if (btn.ignoreRelease) {
+        btn.ignoreRelease = false;              // Rilascio del tasto che ha risvegliato il display
       } else if (!btn.longPressFired) {
         if (otaUi.phase == OTA_PHASE_ERROR) {   // Un tasto chiude subito la schermata di errore OTA
           closeOtaScreen();
           return;
         }
+        if (g_otaWindowActive && otaUi.phase == OTA_PHASE_IDLE) {
+          closeOtaWindow("chiusa con un tasto");
+          return;
+        }
         uint8_t nextP = (sysState.currentPage + 1) % PAGE_COUNT;
         switchToPage(nextP);
       }
-    } else if (btn.stableState == LOW && !btn.longPressFired) {
-      if ((uint32_t)(now - btn.pressStartMs) >= 2000UL) {
+    } else if (btn.stableState == LOW) {
+      uint32_t held = (uint32_t)(now - btn.pressStartMs);
+      if (!btn.longPressFired && held >= 2000UL) {
         btn.longPressFired = true;
         refreshDisplayRegisters();
+      }
+      if (!btn.veryLongFired && held >= 5000UL) {
+        btn.veryLongFired  = true;
+        btn.longPressFired = true;
+        openOtaWindow();                        // 5 s: finestra per l'aggiornamento OTA
       }
     }
   }
 }
 
+void noteUserActivity() {
+  g_lastUserActivityMs = millis();
+  g_interactive = true;
+}
+
+// Tasto premuto durante il risveglio (deep sleep -> EXT1): il rilascio non deve contare come
+// un secondo cambio pagina, ma la pressione lunga (2 s / 5 s) resta disponibile.
+void markWakeButton(ButtonTracker& btn) {
+  if (digitalRead(btn.pin) == LOW) {
+    btn.stableState    = LOW;
+    btn.lastRawState   = LOW;
+    btn.pressStartMs   = 0;       // Premuto dall'avvio
+    btn.ignoreRelease  = true;
+  }
+}
+
 void handlePage2AutoReturn() {
   if (sysState.currentPage == PAGE_WEATHER) return;
+  if (g_otaWindowActive) {               // Durante la finestra OTA il timer riparte alla chiusura
+    sysState.page2EnteredMs = millis();
+    return;
+  }
   if ((uint32_t)(millis() - sysState.page2EnteredMs) >= PAGE2_AUTO_RETURN_MS) {
     Serial.println("[UI] 60s trascorsi su pagina diagnostica -> ritorno automatico a Pagina 1.");
     switchToPage(PAGE_WEATHER);
@@ -1476,6 +2155,7 @@ void initArduinoOTA() {
   ArduinoOTA.onStart([]() {
     esp_task_wdt_reset();
     sysState.otaInProgress = true;
+    noteUserActivity();
     applyWifiSleepMode();    // Radio sempre accesa: trasferimento piu' veloce e stabile
     applyLcdPowerMode();     // Pannello in High Power Mode: avanzamento ben visibile
     otaUi.phase         = OTA_PHASE_RUNNING;
@@ -1540,6 +2220,53 @@ void initArduinoOTA() {
   Serial.printf("[OTA] In ascolto su %s.local\n", OTA_HOSTNAME);
 }
 
+// L'OTA (e il suo annuncio mDNS) resta attivo sempre in modalita' continua; in risparmio
+// energetico solo quando la finestra OTA e' aperta, per non allungare ogni risveglio.
+bool otaAllowedNow() {
+  return power.runMode == RUN_CONTINUOUS || g_otaWindowActive;
+}
+
+void openOtaWindow() {
+  g_otaWindowActive   = true;
+  g_otaWindowUntilMs  = millis() + (uint32_t)OTA_WINDOW_MIN * 60UL * 1000UL;
+  noteUserActivity();
+  applyWifiSleepMode();
+  if (sysState.wifiConnected) initArduinoOTA();
+  power.statusDirty    = true;
+  sysState.needsRedraw = true;
+  Serial.printf("[OTA] Finestra di aggiornamento aperta per %d min\n", OTA_WINDOW_MIN);
+}
+
+void closeOtaWindow(const char* why) {
+  if (!g_otaWindowActive) return;
+  g_otaWindowActive = false;
+  applyWifiSleepMode();
+  power.statusDirty       = true;
+  sysState.currentPage    = PAGE_WEATHER;
+  sysState.needsRedraw    = true;
+  Serial.printf("[OTA] Finestra di aggiornamento %s\n", why);
+}
+
+void handleOtaWindow() {
+  if (!g_otaWindowActive) return;
+  uint32_t now = millis();
+  if (sysState.otaInProgress || otaUi.phase != OTA_PHASE_IDLE) {
+    // Durante un trasferimento (o la schermata di esito) la finestra non scade
+    if ((int32_t)(g_otaWindowUntilMs - now) < 60000L) g_otaWindowUntilMs = now + 60000UL;
+    return;
+  }
+  if ((int32_t)(g_otaWindowUntilMs - now) <= 0) {
+    closeOtaWindow("scaduta");
+    g_interactive = false;              // A batteria si torna a dormire subito
+    return;
+  }
+  static uint32_t lastTick = 0;
+  if ((uint32_t)(now - lastTick) >= 1000UL) {   // Conto alla rovescia
+    lastTick = now;
+    sysState.needsRedraw = true;
+  }
+}
+
 void handleWiFiAndNtp() {
   bool connectedNow = (WiFi.status() == WL_CONNECTED);
 
@@ -1552,11 +2279,19 @@ void handleWiFiAndNtp() {
       IPAddress ip = WiFi.localIP();
       Serial.printf("[WIFI] Connesso! IP: %u.%u.%u.%u\n", ip[0], ip[1], ip[2], ip[3]);
 
-      if (!sysState.ntpConfigured) {
+      // Canale e BSSID per la connessione rapida al prossimo risveglio
+      rtcState.wifiValid      = 1;
+      rtcState.wifiChannel    = (uint8_t)WiFi.channel();
+      memcpy(rtcState.wifiBssid, WiFi.BSSID(), 6);
+      rtcState.wifiFailStreak = 0;
+      lastMqttAttemptMs = millis() - MQTT_RETRY_INTERVAL_MS;   // Connessione MQTT subito
+
+      if (!sysState.ntpConfigured && ntpSyncNeeded()) {
         configTzTime(NTP_TIMEZONE, NTP_SERVER_1, NTP_SERVER_2);
-        sysState.ntpConfigured = true;
+        g_ntpStartedThisBoot = true;
       }
-      initArduinoOTA();
+      sysState.ntpConfigured = true;
+      if (otaAllowedNow()) initArduinoOTA();
     } else {
       Serial.println("[WIFI] Disconnesso!");
       sysState.mqttConnected = false;
@@ -1574,9 +2309,16 @@ void handleWiFiAndNtp() {
 
   if (!connectedNow) {
     uint32_t now = millis();
-    if ((uint32_t)(now - lastWifiAttemptMs) >= WIFI_RETRY_INTERVAL_MS) {
+    uint32_t retryMs = (power.runMode == RUN_ECO) ? ECO_WIFI_RETRY_MS : WIFI_RETRY_INTERVAL_MS;
+    if ((uint32_t)(now - lastWifiAttemptMs) >= retryMs) {
       lastWifiAttemptMs = now;
       sysState.wifiFailCount++;
+      if (g_wifiFastAttempt) {
+        // Canale/BSSID memorizzati non piu' validi (AP cambiato): si torna alla scansione completa
+        g_wifiFastAttempt   = false;
+        rtcState.wifiValid  = 0;
+        Serial.println("[WIFI] Connessione rapida fallita, scansione completa...");
+      }
 
       if (sysState.wifiFailCount >= WIFI_MAX_FAILS_BEFORE_RESET) {
         Serial.println("[WIFI] Hard-reset radio Wi-Fi...");
@@ -1587,6 +2329,7 @@ void handleWiFiAndNtp() {
         WiFi.mode(WIFI_STA);
         WiFi.setAutoReconnect(false);
         applyWifiSleepMode();
+        applyStaticIp();
       } else {
         WiFi.disconnect();
       }
@@ -1594,6 +2337,44 @@ void handleWiFiAndNtp() {
       WiFi.begin(WIFI_SSID, WIFI_PASS);
     }
   }
+}
+
+// In modalita' continua l'NTP parte a ogni connessione; a batteria l'orologio interno prosegue
+// durante il deep sleep e basta riallinearlo una volta all'ora.
+bool ntpSyncNeeded() {
+  if (power.runMode == RUN_CONTINUOUS) return true;
+  time_t nowEpoch = 0;
+  if (!isSystemTimeValid(nullptr, &nowEpoch)) return true;
+  return rtcState.lastNtpEpoch == 0 || (uint32_t)nowEpoch < rtcState.lastNtpEpoch ||
+         ((uint32_t)nowEpoch - rtcState.lastNtpEpoch) >= ECO_NTP_RESYNC_SEC;
+}
+
+void applyStaticIp() {
+  if (STATIC_IP[0] == '\0') return;
+  IPAddress ip, gw, mask, dns;
+  if (!ip.fromString(STATIC_IP) || !gw.fromString(STATIC_GATEWAY) || !mask.fromString(STATIC_SUBNET)) {
+    Serial.println("[WIFI] IP statico non valido: uso il DHCP");
+    return;
+  }
+  if (STATIC_DNS[0] == '\0' || !dns.fromString(STATIC_DNS)) dns = gw;
+  WiFi.config(ip, gw, mask, dns);
+}
+
+// Primo tentativo: a batteria con canale e BSSID memorizzati salta la scansione (~1-2 s in meno)
+void startWifi() {
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);
+  applyWifiSleepMode();
+  applyStaticIp();
+  if (power.runMode == RUN_ECO && rtcState.wifiValid && rtcState.wifiChannel > 0) {
+    g_wifiFastAttempt = true;
+    WiFi.begin(WIFI_SSID, WIFI_PASS, rtcState.wifiChannel, rtcState.wifiBssid, true);
+  } else {
+    g_wifiFastAttempt = false;
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+  }
+  lastWifiAttemptMs = millis();
 }
 
 void handleMqtt() {
@@ -1607,6 +2388,16 @@ void handleMqtt() {
 
   if (connectedNow) {
     mqttClient.loop();
+    if (g_cmdClearPending) {
+      // Cancella il comando "retained" gia' eseguito (messaggio vuoto)
+      if (mqttClient.publish(MQTT_CMD_TOPIC, (const uint8_t*)"", 0, true)) g_cmdClearPending = false;
+    }
+    // In risparmio energetico lo stato si pubblica una volta sola, prima del sonno (enterDeepSleep)
+    bool awakeForUser = (power.runMode == RUN_CONTINUOUS) || g_interactive || g_otaWindowActive;
+    if (awakeForUser &&
+        (power.statusDirty || (uint32_t)(millis() - g_lastStatusPublishMs) >= STATUS_PUBLISH_INTERVAL_MS)) {
+      publishDisplayStatus(0);
+    }
     return;
   }
 
@@ -1618,10 +2409,15 @@ void handleMqtt() {
               : mqttClient.connect(g_mqttClientId);
 
     if (ok) {
+      g_firstWeatherSinceConn = true;
+      g_firstDiagSinceConn    = true;
+      mqttClient.subscribe(MQTT_CMD_TOPIC);      // Per primo: il comando arriva prima dei dati
       mqttClient.subscribe(MQTT_WEATHER_TOPIC);
       mqttClient.subscribe(MQTT_ERROR_TOPIC);
+      g_mqttSubscribedMs     = millis();
       sysState.mqttConnected = true;
       sysState.needsRedraw   = true;
+      power.statusDirty      = true;
     }
   }
 }
@@ -1670,6 +2466,314 @@ void handleOtaErrorScreen() {
 }
 
 // ============================================================================
+// 10b. GESTIONE ALIMENTAZIONE: RILEVAMENTO USB, STATO MQTT, DEEP SLEEP
+// ============================================================================
+
+// Stato del display su MQTT (retained): utile in Home Assistant per batteria e avvisi
+void publishDisplayStatus(uint32_t nextWakeSec) {
+  if (!mqttClient.connected()) return;
+  char buf[320];
+  long rssi = sysState.wifiConnected ? (long)WiFi.RSSI() : 0L;
+  snprintf(buf, sizeof(buf),
+           "{\"fw\":\"%s\",\"batt_v\":%.2f,\"batt_pct\":%u,\"batt_present\":%s,"
+           "\"power\":\"%s\",\"mode\":\"%s\",\"low_battery\":%s,\"ota_window\":%s,"
+           "\"rssi\":%ld,\"wakes\":%lu,\"next_wake_s\":%lu,\"uptime_s\":%lu}",
+           FW_VERSION, power.mv / 1000.0f, (unsigned)power.pct, batteryPresent() ? "true" : "false",
+           powerSourceKey(), power.runMode == RUN_ECO ? "eco" : "continuous",
+           (power.source == PSRC_BATTERY && power.pct <= BATT_LOW_PCT) ? "true" : "false",
+           g_otaWindowActive ? "true" : "false",
+           rssi, (unsigned long)rtcState.wakeCount, (unsigned long)nextWakeSec,
+           (unsigned long)(millis() / 1000UL));
+  if (mqttClient.publish(MQTT_STATUS_TOPIC, buf, true)) {
+    power.statusDirty     = false;
+    g_lastStatusPublishMs = millis();
+  }
+}
+
+void resetPowerHistory() {
+  power.shortCount = 0;
+  power.shortIdx   = 0;
+  power.riseStreak = 0;
+  power.dropStreak = 0;
+  power.longCount  = 0;
+  power.lastLongMs = millis();
+}
+
+void onPowerSourceChanged(uint8_t oldSrc, uint8_t newSrc) {
+  power.source = newSrc;
+  uint8_t oldMode = power.runMode;
+  power.runMode = decideRunMode(newSrc);
+  power.critical = false;
+  resetPowerHistory();
+  power.statusDirty    = true;
+  sysState.needsRedraw = true;
+  Serial.printf("[PWR] Alimentazione: %u -> %s | Modalita': %s\n", oldSrc, powerSourceText(),
+                power.runMode == RUN_ECO ? "risparmio" : "continua");
+
+  if (oldMode != power.runMode) {
+    if (power.runMode == RUN_ECO) {
+      // USB appena scollegata: si resta svegli per il tempo interattivo, poi si dorme
+      noteUserActivity();
+    } else {
+      applyWifiSleepMode();
+      if (sysState.wifiConnected) initArduinoOTA();
+    }
+  }
+}
+
+// Campionamento periodico (solo da svegli). Senza pin dedicato la presenza dell'USB si stima:
+//  - tensione >= 4.18 V o in salita  -> USB (il caricatore sta lavorando)
+//  - calo improvviso di >= 40 mV      -> USB scollegata durante la carica
+//  - calo lento e costante in 3 ore   -> a batteria (USB scollegata a batteria gia' carica)
+void handleBatterySampling() {
+  uint32_t now = millis();
+  if ((uint32_t)(now - power.lastSampleMs) < BATT_SAMPLE_INTERVAL_MS) return;
+  power.lastSampleMs = now;
+
+  uint16_t s = readBatteryMv();
+  // Media esponenziale: le variazioni di carico della radio non fanno ballare la percentuale
+  power.mv = (power.mv == 0 || abs((int)s - (int)power.mv) > 300) ? s : (uint16_t)((power.mv * 3UL + s + 2UL) / 4UL);
+  uint8_t newPct = batteryPercentFromMv(power.mv);
+  if (newPct != power.pct) {
+    power.pct = newPct;
+    sysState.needsRedraw = true;          // Aggiorna l'icona
+  }
+
+  uint8_t src = power.source;
+#if POWER_USB_SENSE_PIN >= 0
+  bool usb = usbSensePresent();
+  if (usb) src = (power.mv < BATT_ABSENT_MV) ? PSRC_USB_NO_BATT : PSRC_USB;
+  else     src = PSRC_BATTERY;
+#else
+  // Media dei campioni piu' vecchi dell'anello (2 minuti) come riferimento
+  uint16_t ref = 0;
+  if (power.shortCount >= 6) {
+    uint32_t acc = 0;
+    uint8_t  n   = power.shortCount / 2;
+    for (uint8_t i = 0; i < n; i++) {
+      uint8_t idx = (uint8_t)((power.shortIdx + 12 - power.shortCount + i) % 12);
+      acc += power.shortRing[idx];
+    }
+    ref = (uint16_t)(acc / n);
+  }
+  power.shortRing[power.shortIdx] = power.mv;
+  power.shortIdx = (power.shortIdx + 1) % 12;
+  if (power.shortCount < 12) power.shortCount++;
+
+  if (power.mv < BATT_ABSENT_MV) {
+    src = PSRC_USB_NO_BATT;
+  } else if (src == PSRC_USB_NO_BATT) {
+    src = PSRC_USB;                          // Batteria inserita con l'USB collegata
+  } else {
+    bool rising  = (ref > 0 && power.mv >= ref + BATT_CHARGE_RISE_MV + 5);
+    bool falling = (ref > 0 && power.mv + BATT_UNPLUG_DROP_MV <= ref);
+    power.riseStreak = rising  ? power.riseStreak + 1 : 0;
+    power.dropStreak = falling ? power.dropStreak + 1 : 0;
+
+    bool holding = (src == PSRC_UNKNOWN) && power.mv >= BATT_USB_HOLD_MV;
+    if (src != PSRC_USB && (holding || power.riseStreak >= 3)) {
+      src = PSRC_USB;
+    } else if (src != PSRC_BATTERY && power.dropStreak >= 3) {
+      src = PSRC_BATTERY;
+    }
+
+    // Andamento lungo: un campione ogni 20 minuti, 10 campioni = 3 ore
+    if ((uint32_t)(now - power.lastLongMs) >= BATT_LONG_SAMPLE_MS) {
+      power.lastLongMs = now;
+      if (power.longCount == 10) {
+        memmove(power.longRing, power.longRing + 1, sizeof(power.longRing) - sizeof(power.longRing[0]));
+        power.longCount = 9;
+      }
+      power.longRing[power.longCount++] = power.mv;
+      if (src != PSRC_BATTERY && power.longCount == 10) {
+        bool neverRose = true;
+        for (uint8_t i = 1; i < 10; i++) {
+          if (power.longRing[i] > power.longRing[i - 1] + 5) { neverRose = false; break; }
+        }
+        if (neverRose && power.longRing[0] >= power.longRing[9] + BATT_SLOW_DECLINE_MV) {
+          src = PSRC_BATTERY;
+        }
+      }
+    }
+  }
+#endif
+
+  if (src != power.source) {
+    onPowerSourceChanged(power.source, src);
+  }
+  if (power.source == PSRC_BATTERY && power.mv < BATT_CRITICAL_MV && power.runMode == RUN_ECO && !power.critical) {
+    power.critical       = true;
+    sysState.needsRedraw = true;
+    Serial.println("[PWR] Batteria esaurita!");
+  }
+}
+
+bool isNightHour(int hour) {
+  if (BATTERY_NIGHT_INTERVAL_MIN <= 0) return false;
+  if (BATTERY_NIGHT_START_HOUR == BATTERY_NIGHT_END_HOUR) return false;
+  if (BATTERY_NIGHT_START_HOUR > BATTERY_NIGHT_END_HOUR) {
+    return hour >= BATTERY_NIGHT_START_HOUR || hour < BATTERY_NIGHT_END_HOUR;
+  }
+  return hour >= BATTERY_NIGHT_START_HOUR && hour < BATTERY_NIGHT_END_HOUR;
+}
+
+// Durata del prossimo sonno: intervallo base, notte, batteria bassa, Wi-Fi assente e
+// allineamento al momento in cui la stazione pubblica i nuovi dati.
+uint32_t computeSleepSeconds() {
+  if (power.critical) return (uint32_t)BATT_CRITICAL_CHECK_MIN * 60UL;
+
+  uint32_t base = (uint32_t)BATTERY_WAKE_INTERVAL_MIN * 60UL;
+  struct tm ti;
+  time_t nowEpoch = 0;
+  bool timeOk = isSystemTimeValid(&ti, &nowEpoch);
+  bool night  = timeOk && isNightHour(ti.tm_hour);
+  if (night && (uint32_t)BATTERY_NIGHT_INTERVAL_MIN * 60UL > base) base = (uint32_t)BATTERY_NIGHT_INTERVAL_MIN * 60UL;
+  if (power.source == PSRC_BATTERY && power.pct <= BATT_LOW_PCT) base *= 2;
+  if (rtcState.wifiFailStreak >= 3 && base < 30UL * 60UL) base = 30UL * 60UL;
+
+  uint32_t sleepSec = base;
+#if BATTERY_SYNC_TO_STATION
+  if (timeOk && stHealth.received && !stHealth.isStale && !stHealth.parseError &&
+      stHealth.stationEpoch > 0 && stHealth.intervalMin > 0 && rtcState.wifiFailStreak == 0) {
+    uint32_t period = (uint32_t)stHealth.intervalMin * 60UL;
+    uint32_t minGap = (base > period / 2) ? base - period / 2 : 60UL;
+    uint32_t next   = stHealth.stationEpoch + ECO_SYNC_MARGIN_SEC;
+    uint32_t target = (uint32_t)nowEpoch + minGap;
+    if (next < target) next += ((target - next + period - 1) / period) * period;
+    uint32_t aligned = next - (uint32_t)nowEpoch;
+    if (aligned >= 60UL && aligned <= base + period) sleepSec = aligned;
+  }
+#endif
+  if (sleepSec < 60UL) sleepSec = 60UL;
+  if (sleepSec > 6UL * 3600UL) sleepSec = 6UL * 3600UL;
+  return sleepSec;
+}
+
+void configureWakeSources(uint32_t sleepSec) {
+  esp_sleep_enable_timer_wakeup((uint64_t)sleepSec * 1000000ULL);
+
+  // Tasti KEY e BOOT: risveglio quando uno dei due va a livello basso
+  const uint64_t keyMask = (1ULL << BTN_KEY_PIN) | (1ULL << BTN_BOOT_PIN);
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);   // Pull-up attivi nel sonno
+  esp_sleep_enable_ext1_wakeup(keyMask, ESP_EXT1_WAKEUP_ANY_LOW);
+  rtc_gpio_pullup_en((gpio_num_t)BTN_KEY_PIN);
+  rtc_gpio_pulldown_dis((gpio_num_t)BTN_KEY_PIN);
+  rtc_gpio_pullup_en((gpio_num_t)BTN_BOOT_PIN);
+  rtc_gpio_pulldown_dis((gpio_num_t)BTN_BOOT_PIN);
+
+#if POWER_USB_SENSE_PIN >= 0
+  // Collegando l'USB il display si risveglia subito e passa alla modalita' continua
+  esp_sleep_enable_ext0_wakeup((gpio_num_t)POWER_USB_SENSE_PIN, 1);
+  rtc_gpio_pullup_dis((gpio_num_t)POWER_USB_SENSE_PIN);
+  rtc_gpio_pulldown_dis((gpio_num_t)POWER_USB_SENSE_PIN);
+#endif
+}
+
+// Fine del risveglio: ultima schermata, stato su MQTT, radio spenta e deep sleep.
+// Il pannello RLCD conserva l'immagine: CS e RST restano alti durante il sonno.
+void enterDeepSleep(uint32_t sleepSec) {
+  Serial.printf("[PWR] Deep sleep per %lu s (sveglio da %lu ms)\n",
+                (unsigned long)sleepSec, (unsigned long)(millis() - g_wakeStartMs));
+
+  // Il dato nella RTC memory deve essere quello mostrato
+  if (!sysState.wifiConnected && WiFi.getMode() != WIFI_OFF) {
+    if (rtcState.wifiFailStreak < 255) rtcState.wifiFailStreak++;
+  }
+
+  // 1. Schermata finale: sempre la pagina meteo
+  if (otaUi.phase != OTA_PHASE_IDLE) otaUi.phase = OTA_PHASE_IDLE;
+  g_otaWindowActive    = false;
+  sysState.currentPage = PAGE_WEATHER;
+  renderScreen();
+  sysState.needsRedraw = false;
+
+  // 2. Stato su MQTT e chiusura ordinata della rete
+  if (mqttClient.connected()) {
+    if (g_cmdClearPending) mqttClient.publish(MQTT_CMD_TOPIC, (const uint8_t*)"", 0, true);
+    publishDisplayStatus(sleepSec);
+    mqttClient.loop();
+    delay(20);
+    mqttClient.disconnect();
+  }
+  espClient.stop();
+  if (g_ntpStartedThisBoot) {
+    time_t nowEpoch = 0;
+    if (isSystemTimeValid(nullptr, &nowEpoch)) rtcState.lastNtpEpoch = (uint32_t)nowEpoch;
+  }
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+
+  // 3. Riferimento per riconoscere la carica al prossimo risveglio: la minima tensione a riposo
+  //    dei risvegli a batteria; appena entrati in risparmio, la tensione a radio spenta piu' un
+  //    margine (dopo un periodo sotto carico la cella risale da sola di qualche mV)
+  if (g_fromDeepSleep && power.source == PSRC_BATTERY &&
+      rtcState.runMode == RUN_ECO && rtcState.powerSource == PSRC_BATTERY &&
+      rtcState.refBattMv > 0 && g_bootRestMv > 0) {
+    rtcState.refBattMv = (g_bootRestMv < rtcState.refBattMv) ? g_bootRestMv : rtcState.refBattMv;
+  } else {
+    delay(30);
+    rtcState.refBattMv = readBatteryMv() + BATT_RELAX_MARGIN_MV;
+  }
+  rtcState.powerSource  = power.source;
+  rtcState.runMode      = power.runMode;
+  rtcState.lastSleepSec = sleepSec;
+  rtcState.displayReady = 1;
+
+  // 4. Pannello in Low Power Mode e linee di controllo bloccate a livello alto
+  setLcdLowPowerMode(true);
+  gpio_set_level((gpio_num_t)RLCD_CS_PIN, 1);
+  gpio_set_level((gpio_num_t)RLCD_RST_PIN, 1);
+  gpio_hold_en((gpio_num_t)RLCD_CS_PIN);
+  gpio_hold_en((gpio_num_t)RLCD_RST_PIN);
+  gpio_deep_sleep_hold_en();
+
+  // 5. Attende il rilascio dei tasti (altrimenti il display si risveglierebbe subito)
+  uint32_t t0 = millis();
+  while ((digitalRead(BTN_KEY_PIN) == LOW || digitalRead(BTN_BOOT_PIN) == LOW) &&
+         (uint32_t)(millis() - t0) < 5000UL) {
+    esp_task_wdt_reset();
+    delay(20);
+  }
+
+  configureWakeSources(sleepSec);
+  Serial.flush();
+  esp_deep_sleep_start();
+}
+
+// Decide quando tornare a dormire in modalita' risparmio energetico
+void handleEcoSleep() {
+  if (power.runMode != RUN_ECO) return;
+  if (sysState.otaInProgress || otaUi.phase != OTA_PHASE_IDLE || g_otaWindowActive) return;
+
+  uint32_t now = millis();
+  if (g_interactive) {
+    // Sveglio finche' l'utente usa i tasti (e almeno finche' il Wi-Fi ha avuto tempo di collegarsi)
+    if ((uint32_t)(now - g_lastUserActivityMs) < (uint32_t)BATTERY_INTERACTIVE_SEC * 1000UL) return;
+    if (!ecoWorkDone() && (uint32_t)(now - g_wakeStartMs) < ECO_MAX_AWAKE_MS) return;
+  } else if (!ecoWorkDone() && (uint32_t)(now - g_wakeStartMs) < ECO_MAX_AWAKE_MS) {
+    return;
+  }
+  enterDeepSleep(computeSleepSeconds());
+}
+
+// Risveglio "silenzioso": dati ricevuti (o attesa dei retained scaduta) e orario valido
+bool ecoWorkDone() {
+  if (power.critical) return true;
+  if (!sysState.wifiConnected || !sysState.mqttConnected) return false;
+  bool gotAll = g_rxWeatherThisWake && g_rxDiagThisWake;
+  bool waited = g_mqttSubscribedMs != 0 && (uint32_t)(millis() - g_mqttSubscribedMs) >= ECO_RETAINED_WAIT_MS;
+  if (!gotAll && !waited) return false;
+  if (!isSystemTimeValid()) return false;   // Attende l'NTP (entro ECO_MAX_AWAKE_MS)
+  return true;
+}
+
+// In risparmio, durante un risveglio senza tasti si disegna una volta sola prima del sonno
+bool renderAllowedNow() {
+  return power.runMode == RUN_CONTINUOUS || g_interactive || g_otaWindowActive ||
+         otaUi.phase != OTA_PHASE_IDLE;
+}
+
+// ============================================================================
 // 11. SETUP & LOOP PRINCIPALE
 // ============================================================================
 void initHardwareWatchdog() {
@@ -1693,29 +2797,85 @@ void initHardwareWatchdog() {
 void setup() {
   // Frequenza ridotta impostata subito, prima di avviare Wi-Fi e periferiche
   setCpuFrequencyMhz(POWER_CPU_FREQ_MHZ);
+  g_wakeStartMs   = millis();
+  g_resetReason   = esp_reset_reason();
+  g_wakeCause     = esp_sleep_get_wakeup_cause();
+  g_fromDeepSleep = (g_resetReason == ESP_RST_DEEPSLEEP);
+
+  // Linee del pannello: prima il livello alto, poi si rilascia il blocco tenuto durante il sonno
+  gpio_set_level((gpio_num_t)RLCD_CS_PIN, 1);
+  gpio_set_level((gpio_num_t)RLCD_RST_PIN, 1);
+  pinMode(RLCD_CS_PIN, OUTPUT);
+  pinMode(RLCD_RST_PIN, OUTPUT);
+  gpio_hold_dis((gpio_num_t)RLCD_CS_PIN);
+  gpio_hold_dis((gpio_num_t)RLCD_RST_PIN);
+  gpio_deep_sleep_hold_dis();
+  if (g_fromDeepSleep) {
+    rtc_gpio_deinit((gpio_num_t)BTN_KEY_PIN);
+    rtc_gpio_deinit((gpio_num_t)BTN_BOOT_PIN);
+#if POWER_USB_SENSE_PIN >= 0
+    rtc_gpio_deinit((gpio_num_t)POWER_USB_SENSE_PIN);
+#endif
+  }
+
+  initRtcState();
+  if (g_fromDeepSleep) rtcState.wakeCount++;
+
   Serial.begin(115200);
-  uint32_t t0 = millis();
-  while (!Serial && (uint32_t)(millis() - t0) < 1200UL) {
-    yield();
+  if (!g_fromDeepSleep) {
+    // Attesa del monitor seriale solo all'avvio: a ogni risveglio costerebbe 1,2 s di batteria
+    uint32_t t0 = millis();
+    while (!Serial && (uint32_t)(millis() - t0) < 1200UL) {
+      yield();
+    }
   }
 
   pinMode(BTN_KEY_PIN,  INPUT_PULLUP);
   pinMode(BTN_BOOT_PIN, INPUT_PULLUP);
+#if POWER_USB_SENSE_PIN >= 0
+  pinMode(POWER_USB_SENSE_PIN, INPUT);
+#endif
+
+  // Fuso orario subito: l'orologio interno prosegue durante il deep sleep
+  setenv("TZ", NTP_TIMEZONE, 1);
+  tzset();
+
+  // Batteria misurata prima di accendere la radio (tensione a riposo)
+  initPowerSource();
 
   uint32_t macLow = (uint32_t)(ESP.getEfuseMac() & 0xFFFFFFFFULL);
   snprintf(g_mqttClientId, sizeof(g_mqttClientId), "%s_%08lX",
            MQTT_CLIENT_PREFIX, (unsigned long)macLow);
 
-  initDisplayHardware();
-  renderScreen();
-  sysState.needsRedraw = false;
+  // Ultimi dati noti dalla RTC memory (ridisegno immediato anche senza rete)
+  restoreFromRtc();
 
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(false);
-  applyWifiSleepMode();
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
-  lastWifiAttemptMs = millis();
+  bool keepImage = g_fromDeepSleep && rtcState.displayReady &&
+                   rtcState.wakesSinceFullInit < ECO_FULL_DISPLAY_INIT_WAKES;
+  initDisplayHardware(keepImage);
+
+  bool keyWake = g_fromDeepSleep && (g_wakeCause == ESP_SLEEP_WAKEUP_EXT1);
+  if (keyWake) {
+    // La pressione che ha risvegliato il display vale come "pagina successiva"
+    noteUserActivity();
+    markWakeButton(btnKey);
+    markWakeButton(btnBoot);
+    switchToPage(PAGE_DIAGNOSTICS);
+  }
+
+  if (power.critical) {
+    // Batteria esaurita: niente Wi-Fi, solo l'avviso a schermo e un nuovo controllo piu' tardi
+    Serial.println("[PWR] Batteria esaurita: Wi-Fi non avviato");
+    enterDeepSleep(computeSleepSeconds());
+    return;
+  }
+
+  if (renderAllowedNow()) {
+    renderScreen();
+    sysState.needsRedraw = false;
+  }
+
+  startWifi();
 
   mqttClient.setServer(MQTT_SERVER, MQTT_PORT);
   mqttClient.setKeepAlive(60);
@@ -1724,10 +2884,13 @@ void setup() {
   mqttClient.setCallback(onMqttMessage);
 
   initHardwareWatchdog();
-  Serial.printf("[PWR] CPU %lu MHz | WiFi modem sleep %s | RLCD %s\n",
+  resetPowerHistory();
+  Serial.printf("[PWR] CPU %lu MHz | WiFi modem sleep %s | RLCD %s | Avvio: %s\n",
                 (unsigned long)getCpuFrequencyMhz(),
                 POWER_WIFI_MODEM_SLEEP ? "ON" : "OFF",
-                g_lcdLowPower ? "Low Power Mode" : "High Power Mode");
+                g_lcdLowPower ? "Low Power Mode" : "High Power Mode",
+                !g_fromDeepSleep ? "reset" : keyWake ? "tasto" :
+                (g_wakeCause == ESP_SLEEP_WAKEUP_EXT0) ? "USB" : "timer");
 }
 
 void loop() {
@@ -1740,13 +2903,17 @@ void loop() {
   handleWiFiAndNtp();
   handleMqtt();
   handleMaintenanceAndWatchdogs();
+  handleBatterySampling();
 
   handleOtaErrorScreen();
+  handleOtaWindow();
 
-  if (sysState.needsRedraw) {
+  if (sysState.needsRedraw && renderAllowedNow()) {
     sysState.needsRedraw = false;
     renderScreen();
   }
+
+  handleEcoSleep();
 
   delay(POWER_LOOP_DELAY_MS);
 }

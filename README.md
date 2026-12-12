@@ -6,12 +6,13 @@ Il pannello è un LCD riflettivo (RLCD) monocromatico da 4,2" a 400×300 pixel: 
 
 ## Funzioni
 
+- **Frecce di tendenza**: nella barra del titolo di temperatura (variazione nell'ultima ora, °C/h) e pressione (tendenza barometrica delle ultime 3 ore, hPa/3h). Freccia orizzontale = stabile, singola = in salita/discesa, doppia = variazione rapida. Compaiono dopo 30 minuti (temperatura) e 1 ora (pressione) di dati.
 - **Pagina meteo**: temperatura, punto di rugiada, umidità, pressione, pioggia di sessione e giornaliera, con ora locale sincronizzata via NTP. I valori fuori range vengono scartati e i dati più vecchi di 35 minuti sono segnalati come non aggiornati.
 - **Pagina stato stazione**: 10 moduli con badge `OK` / `AVV` / `ERR` / `STBY` / `OFF` / `--`: SHT35, BMP280, RTC (con batteria tampone), Ethernet, Wi-Fi, NTP, Blynk, PWSWeather, pluviometro e report MQTT.
 - **Pagina dettagli**: rete e IP della stazione, versione firmware, causa dell'ultimo riavvio e del risveglio, cicli, riavvii anti-blocco, report persi, durata della veglia, RAM libera, temperatura della scheda, campioni dei sensori, elenco di errori e avvisi, più la diagnostica del display stesso.
 - **Aggiornamento OTA a schermo intero**: aggiornamento via Wi-Fi da Arduino IDE (ArduinoOTA con password e mDNS). Durante il trasferimento il display mostra percentuale, barra di avanzamento, KB ricevuti, velocità, tempo trascorso ed esito; in caso di errore la causa resta a schermo per 10 secondi (un tasto la chiude subito).
 - **Risparmio energetico**: CPU a 80 MHz, Wi-Fi in modem sleep e controller del pannello in Low Power Mode, sospesi automaticamente durante l'OTA.
-- **Batteria**: icona con percentuale nell'header (fulmine quando è collegata l'USB), tensione e alimentazione nella pagina 3, avviso "Batteria scarica" e schermata "Batteria esaurita" che protegge la cella.
+- **Batteria**: icona con percentuale nell'header (fulmine quando è collegata l'USB), tensione, alimentazione e autonomia residua stimata nella pagina 3, avviso "Batteria scarica" e schermata "Batteria esaurita" che protegge la cella.
 - **Modalità risparmio a batteria**: senza USB il display dorme in deep sleep e si risveglia solo per aggiornare i dati (allineato al ciclo della stazione); il pannello continua a mostrare l'ultima schermata mentre dorme. Vedi [Batteria e modalità risparmio](#batteria-e-modalità-risparmio).
 - **OTA anche a batteria**: finestra di aggiornamento di 10 minuti aperta tenendo premuto un tasto per 5 secondi o con il comando MQTT `ota`.
 - **Stato su MQTT**: batteria, alimentazione e modalità pubblicate su `wdisplay/status`, pronte per Home Assistant.
@@ -109,6 +110,15 @@ Durante un aggiornamento OTA il modem sleep viene sospeso e il pannello torna in
 
 La scheda ha un portabatteria 18650 con caricatore integrato e misura la tensione della cella su GPIO 4 tramite un partitore 1:3. Il firmware la legge, stima la percentuale con la curva di scarica di una cella Li-ion e la mostra nell'header (icona + percentuale, con un fulmine quando c'è l'USB). Nella pagina 3 trovi tensione, alimentazione e modalità.
 
+### Autonomia residua
+
+A batteria la pagina 3 mostra l'autonomia rimasta (`~20 h`, `~12 g`, `~3 mesi`):
+
+- **stima**: all'inizio viene calcolata da un modello di consumo, con la durata media reale di risvegli e sonni e le correnti `POWER_AWAKE_CURRENT_MA` (90 mA da sveglio) e `POWER_SLEEP_CURRENT_UA` (500 µA in deep sleep, da misurare), sulla capacità `BATT_CAPACITY_MAH` (3000 mAh);
+- **misurata**: dopo almeno 12 ore a batteria e un calo di 5 punti percentuali usa il consumo osservato, che è più affidabile.
+
+Il valore è pubblicato anche su MQTT (`autonomy_h`, `autonomy_src`). Se misuri la corrente in sonno con un multimetro, aggiorna `POWER_SLEEP_CURRENT_UA` per una stima iniziale più precisa.
+
 ### Come funziona a batteria
 
 Quando il display capisce di essere alimentato solo dalla batteria entra in **modalità risparmio**:
@@ -172,7 +182,8 @@ Il display pubblica (retained) su `wdisplay/status` un JSON come questo, a ogni 
 
 ```json
 {"fw":"1.1.0","batt_v":3.89,"batt_pct":62,"batt_present":true,"power":"battery","mode":"eco",
- "low_battery":false,"ota_window":false,"rssi":-58,"wakes":120,"next_wake_s":580,"uptime_s":3}
+ "low_battery":false,"ota_window":false,"autonomy_h":1968,"autonomy_src":"estimated",
+ "rssi":-58,"wakes":120,"next_wake_s":580,"uptime_s":3}
 ```
 
 `power` vale `battery`, `usb`, `usb_no_battery` o `unknown`; `mode` vale `eco` o `continuous`. Esempio per Home Assistant (`configuration.yaml`):
@@ -190,6 +201,11 @@ mqtt:
       value_template: "{{ value_json.batt_v }}"
       unit_of_measurement: "V"
       device_class: voltage
+    - name: "Display meteo autonomia"
+      state_topic: "wdisplay/status"
+      value_template: "{{ value_json.autonomy_h }}"
+      unit_of_measurement: "h"
+      device_class: duration
     - name: "Display meteo alimentazione"
       state_topic: "wdisplay/status"
       value_template: "{{ value_json.power }}"
@@ -215,6 +231,10 @@ mqtt:
 | `BATT_LOW_PCT` / `BATT_ALERT_PCT` | `20` / `10` | Soglie per diradare i risvegli e per l'avviso nell'header |
 | `BATT_CRITICAL_MV` | `3300` | Sotto questa tensione: Wi-Fi spento e schermata "Batteria esaurita" |
 | `BATT_CALIBRATION` | `1.000` | Correzione della lettura: tensione del multimetro / tensione mostrata |
+| `BATT_CAPACITY_MAH` | `3000` | Capacità della cella, per la stima dell'autonomia |
+| `POWER_SLEEP_CURRENT_UA` / `POWER_AWAKE_CURRENT_MA` / `POWER_CONTINUOUS_CURRENT_MA` | `500` / `90` / `38` | Correnti del modello di consumo |
+| `TREND_TEMP_STEADY_C_H` / `TREND_TEMP_FAST_C_H` | `0.5` / `2.0` | Soglie delle frecce della temperatura (°C/h) |
+| `TREND_PRESS_STEADY_HPA` / `TREND_PRESS_FAST_HPA` | `1.0` / `3.6` | Soglie delle frecce della pressione (hPa/3h) |
 
 **Taratura.** L'ADC dell'ESP32-S3 ha una tolleranza di qualche decina di mV, moltiplicata per 3 dal partitore. Misura la batteria con un multimetro, confrontala con la tensione della pagina 3 e imposta `BATT_CALIBRATION` (per esempio 3,95 / 3,91 = `1.010`).
 

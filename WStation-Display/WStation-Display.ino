@@ -16,6 +16,8 @@
  *    risvegli allineati al ciclo della stazione, immagine mantenuta dal pannello durante il sonno
  *  - OTA anche a batteria: finestra di aggiornamento da tasto (5 s) o da comando MQTT
  *  - Stato del display (batteria, alimentazione, modalita') pubblicato via MQTT
+ *  - Frecce di tendenza di temperatura (ultima ora) e pressione (ultime 3 ore)
+ *  - Stima dell'autonomia residua della batteria (modello di consumo, poi consumo misurato)
  */
 
 #include <Arduino.h>
@@ -138,6 +140,22 @@ const uint16_t MQTT_MAX_PAYLOAD            = 2048;                // Report diag
 // (es. multimetro 3.95 V e display 3.91 V -> 3.95 / 3.91 = 1.010)
 #define BATT_DIVIDER_RATIO           3.0f
 #define BATT_CALIBRATION             1.000f
+// Stima dell'autonomia: capacita' della cella e correnti medie (da aggiornare se le misuri)
+#define BATT_CAPACITY_MAH            3000
+#define POWER_SLEEP_CURRENT_UA       500    // Scheda in deep sleep (da misurare con un multimetro)
+#define POWER_AWAKE_CURRENT_MA       90     // Durante un risveglio con Wi-Fi attivo
+#define POWER_CONTINUOUS_CURRENT_MA  38     // Sempre acceso (CPU 80 MHz, modem sleep)
+
+// ----------------------------------------------------------------------------
+// Frecce di tendenza (pagina meteo)
+// ----------------------------------------------------------------------------
+// Temperatura: variazione nell'ultima ora, in °C/h. Stabile sotto la prima soglia,
+// freccia singola fino alla seconda, doppia oltre.
+#define TREND_TEMP_STEADY_C_H        0.5f
+#define TREND_TEMP_FAST_C_H          2.0f
+// Pressione: variazione nelle ultime 3 ore (tendenza barometrica), in hPa/3h
+#define TREND_PRESS_STEADY_HPA       1.0f
+#define TREND_PRESS_FAST_HPA         3.6f
 
 // ============================================================================
 // 2. PINOUT UFFICIALE WAVESHARE ESP32-S3-RLCD-4.2
@@ -336,9 +354,17 @@ struct PowerState {
 
 // Dati conservati nella RTC memory: sopravvivono al deep sleep e ai riavvii software
 // (non allo spegnimento). Servono a ridisegnare subito l'ultima schermata al risveglio.
-#define RTC_STATE_MAGIC      0x57445302UL
+#define RTC_STATE_MAGIC      0x57445303UL
+#define TREND_SAMPLES        24     // Un campione per messaggio meteo (~10 min): circa 4 ore
 #define RTC_WEATHER_MAX      512
 #define RTC_DIAG_MAX         1600
+
+// Campione dello storico per le frecce di tendenza (valori x10, INT16_MIN = non valido)
+struct TrendSample {
+  uint32_t epoch;
+  int16_t  temp10;
+  int16_t  press10;   // hPa x10 - 10000 (sta in un int16)
+};
 
 struct RtcState {
   uint32_t magic;
@@ -368,6 +394,15 @@ struct RtcState {
   uint32_t diagRxEpoch;
   uint16_t diagLen;
   uint8_t  diagPayload[RTC_DIAG_MAX];
+  // Storico per le frecce di tendenza (anello)
+  TrendSample trend[TREND_SAMPLES];
+  uint8_t  trendCount;
+  uint8_t  trendHead;            // Indice del prossimo campione da scrivere
+  // Sessione a batteria (stima dell'autonomia)
+  uint8_t  battStartPct;
+  uint32_t battStartEpoch;       // Inizio del funzionamento a batteria (0 = non a batteria)
+  uint16_t ecoAwakeMsAvg;        // Durata media di un risveglio
+  uint16_t ecoSleepSecAvg;       // Durata media di un sonno
 };
 
 // ============================================================================
@@ -879,8 +914,66 @@ void initPowerSource() {
   power.runMode = decideRunMode(src);
   power.critical = (src == PSRC_BATTERY) && (mv < BATT_CRITICAL_MV);
   power.lastSampleMs = millis();
+  updateBatterySession();
   Serial.printf("[PWR] Batteria %u mV (%u%%) | Alimentazione: %s | Modalita': %s\n",
                 mv, power.pct, powerSourceText(), power.runMode == RUN_ECO ? "risparmio" : "continua");
+}
+
+// ---------------------------------------------------------------------------
+// Stima dell'autonomia residua
+// ---------------------------------------------------------------------------
+// Tiene traccia dell'inizio del funzionamento a batteria (per misurare il consumo reale)
+void updateBatterySession() {
+  if (power.source != PSRC_BATTERY) {
+    rtcState.battStartEpoch = 0;
+    return;
+  }
+  time_t nowEpoch = 0;
+  if (rtcState.battStartEpoch == 0 && isSystemTimeValid(nullptr, &nowEpoch)) {
+    rtcState.battStartEpoch = (uint32_t)nowEpoch;
+    rtcState.battStartPct   = power.pct;
+  }
+}
+
+// Ore di autonomia stimate (-1 = non disponibile). measured = true se calcolata dal calo reale
+// della carica (almeno 12 ore e 5 punti percentuali a batteria), altrimenti dal modello di consumo.
+int32_t estimateAutonomyHours(bool& measured) {
+  measured = false;
+  if (power.source != PSRC_BATTERY && power.source != PSRC_UNKNOWN) return -1;
+  if (!batteryPresent()) return -1;
+
+  time_t nowEpoch = 0;
+  if (power.source == PSRC_BATTERY && rtcState.battStartEpoch > 0 &&
+      isSystemTimeValid(nullptr, &nowEpoch) && (uint32_t)nowEpoch > rtcState.battStartEpoch) {
+    float hours = ((uint32_t)nowEpoch - rtcState.battStartEpoch) / 3600.0f;
+    int16_t drop = (int16_t)rtcState.battStartPct - (int16_t)power.pct;
+    if (hours >= 12.0f && drop >= 5) {
+      measured = true;
+      float pctPerHour = drop / hours;
+      return (int32_t)lroundf(power.pct / pctPerHour);
+    }
+  }
+
+  // Modello: corrente media del ciclo risveglio/sonno (o consumo continuo)
+  float avgMa;
+  if (power.runMode == RUN_ECO) {
+    float awakeS = (rtcState.ecoAwakeMsAvg  > 0 ? rtcState.ecoAwakeMsAvg  : 3000) / 1000.0f;
+    float sleepS = (rtcState.ecoSleepSecAvg > 0 ? rtcState.ecoSleepSecAvg : (uint16_t)(BATTERY_WAKE_INTERVAL_MIN * 60));
+    avgMa = (awakeS * POWER_AWAKE_CURRENT_MA + sleepS * (POWER_SLEEP_CURRENT_UA / 1000.0f)) / (awakeS + sleepS);
+  } else {
+    avgMa = POWER_CONTINUOUS_CURRENT_MA;
+  }
+  if (avgMa <= 0.01f) return -1;
+  float remainingMah = (power.pct / 100.0f) * BATT_CAPACITY_MAH;
+  return (int32_t)lroundf(remainingMah / avgMa);
+}
+
+// "~3 mesi" / "~12 g" / "~20 h"
+void formatAutonomy(int32_t hours, char* out, size_t len) {
+  if (hours < 0)              snprintf(out, len, "--");
+  else if (hours < 48)        snprintf(out, len, "~%ld h", (long)hours);
+  else if (hours < 60L * 24L) snprintf(out, len, "~%ld g", (long)((hours + 12) / 24));
+  else                        snprintf(out, len, "~%ld mesi", (long)((hours + 360) / 720));
 }
 
 // ============================================================================
@@ -1332,6 +1425,128 @@ float computeFeelsLike(float tempC, float rh) {
   return tempC + 0.33f * e - 4.0f;
 }
 
+// ---------------------------------------------------------------------------
+// Storico e frecce di tendenza
+// ---------------------------------------------------------------------------
+const int16_t TREND_INVALID = INT16_MIN;
+
+TrendSample& trendAt(uint8_t i) {   // i = 0 piu' vecchio ... trendCount-1 piu' recente
+  uint8_t idx = (uint8_t)((rtcState.trendHead + TREND_SAMPLES - rtcState.trendCount + i) % TREND_SAMPLES);
+  return rtcState.trend[idx];
+}
+
+void recordTrendSample(uint32_t epoch) {
+  TrendSample smp;
+  smp.epoch   = epoch;
+  smp.temp10  = weather.tempOk  ? (int16_t)lroundf(weather.temperature * 10.0f) : TREND_INVALID;
+  smp.press10 = weather.pressOk ? (int16_t)lroundf(weather.pressure * 10.0f - 10000.0f) : TREND_INVALID;
+
+  // Due messaggi a meno di 4 minuti: si aggiorna l'ultimo campione invece di aggiungerne uno
+  if (rtcState.trendCount > 0) {
+    TrendSample& last = trendAt(rtcState.trendCount - 1);
+    if (epoch < last.epoch) {           // Orologio tornato indietro: storico non affidabile
+      rtcState.trendCount = 0;
+    } else if (epoch - last.epoch < 240UL) {
+      last = smp;
+      return;
+    }
+  }
+  rtcState.trend[rtcState.trendHead] = smp;
+  rtcState.trendHead = (uint8_t)((rtcState.trendHead + 1) % TREND_SAMPLES);
+  if (rtcState.trendCount < TREND_SAMPLES) rtcState.trendCount++;
+}
+
+// Variazione normalizzata sul periodo di riferimento (es. per ora o per 3 ore).
+// Serve almeno minSpanSec di storico; il campione recente deve essere ancora attuale.
+bool computeTrend(bool pressure, uint32_t windowSec, uint32_t minSpanSec, uint32_t perSec, float& outDelta) {
+  if (rtcState.trendCount < 2 || weather.isStale) return false;
+  time_t nowEpoch = 0;
+  if (!isSystemTimeValid(nullptr, &nowEpoch)) return false;
+
+  int16_t newestVal = TREND_INVALID, oldestVal = TREND_INVALID;
+  uint32_t newestEpoch = 0, oldestEpoch = 0;
+  for (int16_t i = rtcState.trendCount - 1; i >= 0; i--) {
+    TrendSample& smp = trendAt((uint8_t)i);
+    int16_t v = pressure ? smp.press10 : smp.temp10;
+    if (v == TREND_INVALID) continue;
+    if (newestVal == TREND_INVALID) {
+      if ((uint32_t)nowEpoch > smp.epoch + 2400UL) return false;   // Ultimo dato troppo vecchio
+      newestVal = v; newestEpoch = smp.epoch;
+      continue;
+    }
+    if (newestEpoch - smp.epoch > windowSec) break;
+    oldestVal = v; oldestEpoch = smp.epoch;
+  }
+  if (oldestVal == TREND_INVALID) return false;
+  uint32_t span = newestEpoch - oldestEpoch;
+  if (span < minSpanSec) return false;
+  outDelta = ((float)(newestVal - oldestVal) / 10.0f) * (float)perSec / (float)span;
+  return true;
+}
+
+int8_t trendLevel(float delta, float steady, float fast) {
+  float a = fabsf(delta);
+  if (a < steady) return 0;
+  int8_t lvl = (a >= fast) ? 2 : 1;
+  return (delta > 0) ? lvl : (int8_t)-lvl;
+}
+
+// Freccia 11x13 px: su/giu' (doppia se rapida) o orizzontale se stabile
+int16_t drawTrendArrow(int16_t x, int16_t y, int8_t level) {
+  if (level == 0) {
+    u8g2.drawBox(x, y + 5, 7, 3);
+    u8g2.drawTriangle(x + 6, y + 1, x + 6, y + 11, x + 11, y + 6);
+    return 12;
+  }
+  int16_t w = 0;
+  uint8_t count = (level == 2 || level == -2) ? 2 : 1;
+  for (uint8_t k = 0; k < count; k++) {
+    int16_t ax = x + k * 8;            // Doppia freccia: le due punte si sovrappongono un po'
+    if (level > 0) {
+      u8g2.drawTriangle(ax + 5, y, ax, y + 6, ax + 11, y + 6);
+      u8g2.drawBox(ax + 4, y + 6, 3, 7);
+    } else {
+      u8g2.drawBox(ax + 4, y, 3, 7);
+      u8g2.drawTriangle(ax, y + 7, ax + 11, y + 7, ax + 5, y + 13);
+    }
+    w = (int16_t)(ax - x + 12);
+  }
+  return w;
+}
+
+// Tendenza nella barra del titolo di un riquadro (testo bianco su nero), allineata a destra
+// minX = fine del titolo: se il valore non ci sta resta solo la freccia
+void drawTrendInHeader(int16_t minX, int16_t rightX, int16_t baseY, int8_t level, const char* text) {
+  u8g2.setDrawColor(0);
+  u8g2.setFont(u8g2_font_helvB10_tf);
+  int16_t tw = u8g2.getUTF8Width(text);
+  int16_t aw = (level == 2 || level == -2) ? 20 : 12;
+  int16_t x  = rightX - tw;
+  if (x - 4 - aw >= minX + 8) {
+    u8g2.drawUTF8(x, baseY, text);
+    drawTrendArrow(x - 4 - aw, baseY - 12, level);
+  } else {
+    drawTrendArrow(rightX - aw, baseY - 12, level);
+  }
+  u8g2.setDrawColor(1);
+}
+
+void drawWeatherTrends(int16_t tempTitleEnd, int16_t tempRightX, int16_t tempBaseY,
+                       int16_t pressTitleEnd, int16_t pressRightX, int16_t pressBaseY) {
+  char buf[16];
+  float d = 0.0f;
+  if (weather.tempOk && computeTrend(false, 3600UL + 300UL, 1800UL, 3600UL, d)) {
+    if (fabsf(d) < 0.05f) d = 0.0f;
+    snprintf(buf, sizeof(buf), "%+.1f°/h", d);
+    drawTrendInHeader(tempTitleEnd, tempRightX, tempBaseY, trendLevel(d, TREND_TEMP_STEADY_C_H, TREND_TEMP_FAST_C_H), buf);
+  }
+  if (weather.pressOk && computeTrend(true, 3UL * 3600UL + 300UL, 3600UL, 3UL * 3600UL, d)) {
+    if (fabsf(d) < 0.05f) d = 0.0f;
+    snprintf(buf, sizeof(buf), "%+.1f/3h", d);
+    drawTrendInHeader(pressTitleEnd, pressRightX, pressBaseY, trendLevel(d, TREND_PRESS_STEADY_HPA, TREND_PRESS_FAST_HPA), buf);
+  }
+}
+
 void drawWeatherPage() {
   const int16_t centerTopY    = 38;
   const int16_t centerBottomY = 212;
@@ -1413,6 +1628,9 @@ void drawWeatherPage() {
 
   drawMetricBox(rightX, centerTopY, rightW, boxH1, "UMIDITA'", humStr);
   drawMetricBox(rightX, centerTopY + boxH1 + gapY, rightW, boxH2, "PRESSIONE", pressStr);
+  u8g2.setFont(u8g2_font_helvB10_tf);
+  drawWeatherTrends(leftX + 8 + u8g2.getUTF8Width("TEMPERATURA"), leftX + leftW - 8, centerTopY + 18,
+                    rightX + 7 + u8g2.getUTF8Width("PRESSIONE"), rightX + rightW - 8, centerTopY + boxH1 + gapY + 18);
 
   const int16_t footY = 220;
   const int16_t footH = 72;
@@ -1728,17 +1946,18 @@ void drawDetailsPage() {
            g_lcdLowPower ? "Low Power 1Hz" : "High Power");
   u8g2.drawUTF8(x + 8, ty, line); ty += dLineH;
 
-  char modeBuf[40];
-  if (power.runMode == RUN_ECO) {
-    snprintf(modeBuf, sizeof(modeBuf), "Risparmio (risvegli: %lu)", (unsigned long)rtcState.wakeCount);
+  char autoBuf[16];
+  bool measured = false;
+  formatAutonomy(estimateAutonomyHours(measured), autoBuf, sizeof(autoBuf));
+  const char* modeTxt = (power.runMode == RUN_ECO) ? "Risparmio" : "Sempre acceso";
+  if (!batteryPresent()) {
+    snprintf(line, sizeof(line), "Batteria: assente | Alim.: %s | %s", powerSourceText(), modeTxt);
+  } else if (onExternalPower()) {
+    snprintf(line, sizeof(line), "Batteria: %.2f V %u%% | Alim.: %s | %s",
+             power.mv / 1000.0f, (unsigned)power.pct, powerSourceText(), modeTxt);
   } else {
-    snprintf(modeBuf, sizeof(modeBuf), "Sempre acceso");
-  }
-  if (batteryPresent()) {
-    snprintf(line, sizeof(line), "Batteria: %.2f V %u%% | Alim.: %s | Modo: %s",
-             power.mv / 1000.0f, (unsigned)power.pct, powerSourceText(), modeBuf);
-  } else {
-    snprintf(line, sizeof(line), "Batteria: assente | Alim.: %s | Modo: %s", powerSourceText(), modeBuf);
+    snprintf(line, sizeof(line), "Batteria: %.2f V %u%% | %s | Autonomia: %s (%s)",
+             power.mv / 1000.0f, (unsigned)power.pct, modeTxt, autoBuf, measured ? "misurata" : "stima");
   }
   u8g2.drawUTF8(x + 8, ty, line);
 }
@@ -1812,6 +2031,7 @@ void storeWeatherInRtc(const byte* payload, unsigned int length, uint32_t hash) 
   }
   rtcState.weatherHash        = hash;
   rtcState.weatherChangeEpoch = timeOk ? (uint32_t)nowEpoch : 0;
+  if (timeOk) recordTrendSample((uint32_t)nowEpoch);
   rtcState.hasPrevRain        = weather.hasPrevRainRx ? 1 : 0;
   rtcState.prevRainEpoch      = (uint32_t)weather.prevRainEpoch;
   snprintf(rtcState.rainTitle, sizeof(rtcState.rainTitle), "%s", weather.rainCardTitle);
@@ -2472,16 +2692,21 @@ void handleOtaErrorScreen() {
 // Stato del display su MQTT (retained): utile in Home Assistant per batteria e avvisi
 void publishDisplayStatus(uint32_t nextWakeSec) {
   if (!mqttClient.connected()) return;
-  char buf[320];
+  char buf[384];
   long rssi = sysState.wifiConnected ? (long)WiFi.RSSI() : 0L;
+  bool measured = false;
+  int32_t autoH = estimateAutonomyHours(measured);
+  char autoJson[48];
+  if (autoH >= 0) snprintf(autoJson, sizeof(autoJson), "%ld,\"autonomy_src\":\"%s\"", (long)autoH, measured ? "measured" : "estimated");
+  else            snprintf(autoJson, sizeof(autoJson), "null");
   snprintf(buf, sizeof(buf),
            "{\"fw\":\"%s\",\"batt_v\":%.2f,\"batt_pct\":%u,\"batt_present\":%s,"
            "\"power\":\"%s\",\"mode\":\"%s\",\"low_battery\":%s,\"ota_window\":%s,"
-           "\"rssi\":%ld,\"wakes\":%lu,\"next_wake_s\":%lu,\"uptime_s\":%lu}",
+           "\"autonomy_h\":%s,\"rssi\":%ld,\"wakes\":%lu,\"next_wake_s\":%lu,\"uptime_s\":%lu}",
            FW_VERSION, power.mv / 1000.0f, (unsigned)power.pct, batteryPresent() ? "true" : "false",
            powerSourceKey(), power.runMode == RUN_ECO ? "eco" : "continuous",
            (power.source == PSRC_BATTERY && power.pct <= BATT_LOW_PCT) ? "true" : "false",
-           g_otaWindowActive ? "true" : "false",
+           g_otaWindowActive ? "true" : "false", autoJson,
            rssi, (unsigned long)rtcState.wakeCount, (unsigned long)nextWakeSec,
            (unsigned long)(millis() / 1000UL));
   if (mqttClient.publish(MQTT_STATUS_TOPIC, buf, true)) {
@@ -2505,6 +2730,7 @@ void onPowerSourceChanged(uint8_t oldSrc, uint8_t newSrc) {
   power.runMode = decideRunMode(newSrc);
   power.critical = false;
   resetPowerHistory();
+  updateBatterySession();
   power.statusDirty    = true;
   sysState.needsRedraw = true;
   Serial.printf("[PWR] Alimentazione: %u -> %s | Modalita': %s\n", oldSrc, powerSourceText(),
@@ -2717,6 +2943,13 @@ void enterDeepSleep(uint32_t sleepSec) {
   rtcState.powerSource  = power.source;
   rtcState.runMode      = power.runMode;
   rtcState.lastSleepSec = sleepSec;
+  updateBatterySession();
+  // Medie mobili di veglia e sonno per il modello di consumo (~1/32 per ciclo)
+  uint32_t awakeMs = (uint32_t)(millis() - g_wakeStartMs) + 250UL;   // + avvio dal deep sleep
+  if (awakeMs > 60000UL) awakeMs = 60000UL;
+  uint32_t sl = sleepSec > 65000UL ? 65000UL : sleepSec;
+  rtcState.ecoAwakeMsAvg  = rtcState.ecoAwakeMsAvg  ? (uint16_t)((rtcState.ecoAwakeMsAvg  * 31UL + awakeMs) / 32UL) : (uint16_t)awakeMs;
+  rtcState.ecoSleepSecAvg = rtcState.ecoSleepSecAvg ? (uint16_t)((rtcState.ecoSleepSecAvg * 31UL + sl) / 32UL) : (uint16_t)sl;
   rtcState.displayReady = 1;
 
   // 4. Pannello in Low Power Mode e linee di controllo bloccate a livello alto

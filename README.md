@@ -12,7 +12,7 @@ Il pannello è un LCD riflettivo (RLCD) monocromatico da 4,2" a 400×300 pixel: 
 - **Pagina dettagli**: rete e IP della stazione, versione firmware, causa dell'ultimo riavvio e del risveglio, cicli, riavvii anti-blocco, report persi, durata della veglia, RAM libera, temperatura della scheda, campioni dei sensori, elenco di errori e avvisi, più la diagnostica del display stesso.
 - **Aggiornamento OTA a schermo intero**: aggiornamento via Wi-Fi da Arduino IDE (ArduinoOTA con password e mDNS). Durante il trasferimento il display mostra percentuale, barra di avanzamento, KB ricevuti, velocità, tempo trascorso ed esito; in caso di errore la causa resta a schermo per 10 secondi (un tasto la chiude subito).
 - **Risparmio energetico**: CPU a 80 MHz, Wi-Fi in modem sleep e controller del pannello in Low Power Mode, sospesi automaticamente durante l'OTA.
-- **Batteria**: icona con percentuale nell'header (fulmine quando è collegata l'USB), tensione, alimentazione e autonomia residua stimata nella pagina 3, avviso "Batteria scarica" e schermata "Batteria esaurita" che protegge la cella.
+- **Batteria**: icona con percentuale nell'header (fulmine quando è collegata l'USB, riempimento animato mentre la cella è in carica), schermata "In carica" con batteria animata per 6 secondi quando si collega l'USB, tensione, alimentazione e autonomia residua stimata nella pagina 3, avviso "Batteria scarica" e schermata "Batteria esaurita" che protegge la cella.
 - **Modalità risparmio a batteria**: senza USB il display dorme in deep sleep e si risveglia solo per aggiornare i dati (allineato al ciclo della stazione); il pannello continua a mostrare l'ultima schermata mentre dorme. Vedi [Batteria e modalità risparmio](#batteria-e-modalità-risparmio).
 - **OTA anche a batteria**: finestra di aggiornamento di 10 minuti aperta tenendo premuto un tasto per 5 secondi o con il comando MQTT `ota`.
 - **Stato su MQTT**: batteria, alimentazione e modalità pubblicate su `wdisplay/status`, pronte per Home Assistant.
@@ -23,8 +23,11 @@ Il pannello è un LCD riflettivo (RLCD) monocromatico da 4,2" a 400×300 pixel: 
 | Azione | Effetto |
 | :--- | :--- |
 | Pressione breve di **KEY** o **BOOT** | Pagina successiva (a batteria risveglia il display e mostra la pagina 2) |
-| Pressione lunga (2 s) | Refresh completo del display |
+| Tasto tenuto premuto | Dopo 1 s compare il conto alla rovescia verso la finestra OTA |
+| Rilascio tra 2 e 5 s | Refresh completo del display |
 | Pressione molto lunga (5 s) | Apre la finestra OTA per 10 minuti (un tasto la chiude) |
+
+> Usa sempre **KEY** o **BOOT**. Il tasto **PWR** non è gestito dal firmware: per progetto della scheda una pressione lunga di PWR spegne il display (e lo fa ripartire se è collegata l'USB).
 
 Dalle pagine 2 e 3 il display torna da solo alla pagina meteo dopo 60 secondi. A batteria, 60 secondi dopo l'ultimo tasto torna a dormire.
 
@@ -176,7 +179,7 @@ Con l'USB il pin legge 2,5 V (livello alto), a batteria 0 V. Il punto VBUS deve 
 
 In risparmio il display è spento quasi sempre, quindi Arduino IDE non lo vede. Per aggiornarlo:
 
-- **Tasto**: tieni premuto KEY o BOOT per 5 secondi. Si apre la schermata "PRONTO PER L'OTA" con conto alla rovescia di 10 minuti, nome mDNS e IP; la radio resta accesa e la porta `wdisplay-rlcd.local` compare in *Strumenti → Porta*. La finestra si allunga da sola durante il trasferimento; un tasto la chiude.
+- **Tasto**: tieni premuto KEY o BOOT (non PWR, che spegne la scheda) per 5 secondi. Dopo 1 secondo compare "TASTO PREMUTO" con il conto alla rovescia; allo zero si apre la schermata "PRONTO PER L'OTA" con conto alla rovescia di 10 minuti, nome mDNS e IP; la radio resta accesa e la porta `wdisplay-rlcd.local` compare in *Strumenti → Porta*. La finestra si allunga da sola durante il trasferimento; un tasto la chiude.
 - **Da remoto**: pubblica `ota` (retained) sul topic `wdisplay/cmd`. Al risveglio successivo (entro 10 minuti, 30 di notte) il display apre la finestra e cancella il comando.
 - **Con l'USB collegata** l'OTA funziona sempre, come prima.
 

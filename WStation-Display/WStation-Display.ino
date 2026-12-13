@@ -17,6 +17,7 @@
  *  - OTA anche a batteria: finestra di aggiornamento da tasto (5 s) o da comando MQTT
  *  - Stato del display (batteria, alimentazione, modalita') pubblicato via MQTT
  *  - Frecce di tendenza di temperatura (ultima ora) e pressione (ultime 3 ore)
+ *  - Animazione di carica: schermata "In carica" all'aggancio dell'USB e icona animata
  *  - Stima dell'autonomia residua della batteria (modello di consumo, poi consumo misurato)
  */
 
@@ -450,6 +451,11 @@ uint32_t g_mqttSubscribedMs      = 0;
 bool     g_cmdClearPending       = false;  // Comando MQTT eseguito: da cancellare (retained vuoto)
 uint32_t g_lastStatusPublishMs   = 0;
 bool     g_otaWindowActive       = false;
+uint8_t  g_holdHintSec           = 0;      // Secondi di pressione mostrati verso la finestra OTA (0 = nessuno)
+const uint32_t OTA_HOLD_MS        = 5000UL; // Pressione che apre la finestra OTA
+uint32_t g_chargeSplashUntilMs   = 0;      // Schermata "In carica" visibile fino a (0 = chiusa)
+const uint32_t CHARGE_SPLASH_MS     = 6000UL;
+const uint32_t CHARGE_ANIM_FRAME_MS = 1000UL;  // Il pannello in Low Power Mode si aggiorna a 1 Hz
 uint32_t g_otaWindowUntilMs      = 0;
 
 const uint32_t BATT_SAMPLE_INTERVAL_MS   = 10UL * 1000UL;
@@ -867,6 +873,26 @@ uint8_t batteryPercentFromMv(uint16_t mv) {
 }
 
 bool batteryPresent()  { return power.source != PSRC_USB_NO_BATT && power.mv >= BATT_ABSENT_MV; }
+// In carica: USB collegata, cella presente e non ancora piena
+bool isCharging() {
+  return power.source == PSRC_USB && batteryPresent() && power.mv < BATT_USB_HOLD_MV && power.pct < 99;
+}
+
+bool chargeSplashActive() {
+  return g_chargeSplashUntilMs != 0;
+}
+
+// Fotogramma dell'animazione di carica (0..3): il riempimento sale dal livello attuale al pieno
+uint8_t chargeAnimPhase() {
+  return (uint8_t)((millis() / CHARGE_ANIM_FRAME_MS) % 4);
+}
+
+// Larghezza animata del riempimento: livello reale -> pieno in 4 fotogrammi
+int16_t chargeAnimFill(int16_t baseW, int16_t fullW) {
+  if (baseW >= fullW) return fullW;
+  return (int16_t)(baseW + ((int32_t)(fullW - baseW) * chargeAnimPhase()) / 3);
+}
+
 bool batteryLooksAbsent(uint16_t mv, uint16_t ripple) {
   return mv < BATT_ABSENT_MV || ripple >= BATT_ABSENT_RIPPLE_MV;
 }
@@ -1281,6 +1307,7 @@ int16_t drawPowerIndicator(int16_t rightX, int16_t baseY) {
   uint8_t pct = power.pct > 100 ? 100 : power.pct;
   int16_t fillW = (int16_t)(((int32_t)(bodyW - 4) * pct + 50) / 100);
   if (pct > 0 && fillW < 1) fillW = 1;
+  if (isCharging()) fillW = chargeAnimFill(fillW, bodyW - 4);   // Animazione di carica
   if (fillW > 0) u8g2.drawBox(bodyX + 2, top + 2, fillW, bodyH - 4);
 
   char pctBuf[8];
@@ -1362,6 +1389,105 @@ void drawOtaWindowScreen() {
 }
 
 // Batteria esaurita: Wi-Fi spento, controllo periodico finche' non si collega l'USB
+// Schermata "In carica" (qualche secondo all'aggancio dell'USB): batteria grande con
+// segmenti che si accendono uno dopo l'altro dal livello attuale fino al pieno
+void drawChargingScreen() {
+  u8g2.clearBuffer();
+  char line[64];
+  bool full = !isCharging();
+  drawTitleBar(full ? "BATTERIA CARICA" : "IN CARICA", "USB");
+
+  const int16_t bx = 110, by = 66, bw = 170, bh = 84, seg = 5;
+  u8g2.drawFrame(bx, by, bw, bh);
+  u8g2.drawFrame(bx + 1, by + 1, bw - 2, bh - 2);
+  u8g2.drawBox(bx + bw, by + 26, 10, bh - 52);
+
+  const int16_t innerX = bx + 6, innerW = bw - 12, gap = 4;
+  const int16_t segW = (innerW - gap * (seg - 1)) / seg;
+  uint8_t lit = (uint8_t)((power.pct + 19) / 20);          // Segmenti pieni per il livello reale
+  if (lit > seg) lit = seg;
+  if (!full) {
+    uint8_t extra = (uint8_t)(((seg - lit) * chargeAnimPhase() + 2) / 3);
+    lit = (uint8_t)(lit + extra);
+    if (lit > seg) lit = seg;
+  }
+  for (uint8_t i = 0; i < seg; i++) {
+    int16_t sx = innerX + i * (segW + gap);
+    if (i < lit) u8g2.drawBox(sx, by + 6, segW, bh - 12);
+    else         u8g2.drawFrame(sx, by + 6, segW, bh - 12);
+  }
+  // Fulmine grande al centro: bianco pieno con bordo nero, leggibile sui segmenti pieni e vuoti
+  const int16_t cx = bx + bw / 2, cy = by + bh / 2;
+  static const int8_t bolt[4][6] = {          // Poligono A(8,-30) B(-16,4) C(-2,4) D(-8,30) E(16,-4) F(2,-4)
+    {  8, -30, -16,  4, -2,  4 },             // A B C
+    {  8, -30,  -2,  4,  2, -4 },             // A C F
+    {  2,  -4,  -2,  4, -8, 30 },             // F C D
+    {  2,  -4,  -8, 30, 16, -4 },             // F D E
+  };
+  for (uint8_t pass = 0; pass < 2; pass++) {
+    u8g2.setDrawColor(pass == 0 ? 1 : 0);
+    const int8_t r = (pass == 0) ? 2 : 0;
+    for (int8_t dx = -r; dx <= r; dx++) {
+      for (int8_t dy = -r; dy <= r; dy++) {
+        for (uint8_t t = 0; t < 4; t++) {
+          u8g2.drawTriangle(cx + bolt[t][0] + dx, cy + bolt[t][1] + dy,
+                            cx + bolt[t][2] + dx, cy + bolt[t][3] + dy,
+                            cx + bolt[t][4] + dx, cy + bolt[t][5] + dy);
+        }
+      }
+    }
+  }
+  u8g2.setDrawColor(1);
+
+  u8g2.setFont(u8g2_font_helvB18_tf);
+  snprintf(line, sizeof(line), "%u%%", (unsigned)power.pct);
+  drawCenteredUTF8(190, line);
+  u8g2.setFont(u8g2_font_helvR10_tf);
+  snprintf(line, sizeof(line), "Tensione batteria: %.2f V", power.mv / 1000.0f);
+  drawCenteredUTF8(214, line);
+  drawCenteredUTF8(234, full ? "Alimentazione USB collegata" : "Alimentazione USB collegata: batteria in carica");
+
+  u8g2.drawHLine(0, 252, SCREEN_WIDTH);
+  u8g2.drawHLine(0, 253, SCREEN_WIDTH);
+  u8g2.setFont(u8g2_font_helvR08_tf);
+  drawCenteredUTF8(272, "Display sempre acceso finche' resta collegato");
+  drawCenteredUTF8(290, "Premi un tasto per tornare al meteo");
+  u8g2.sendBuffer();
+}
+
+// Tasto tenuto premuto: conto alla rovescia verso la finestra OTA, cosi' si sa quando lasciarlo
+void drawHoldHintScreen() {
+  u8g2.clearBuffer();
+  char line[64];
+  drawTitleBar("TASTO PREMUTO", "");
+
+  u8g2.setFont(u8g2_font_helvB14_tf);
+  drawCenteredUTF8(80, "Continua a tenere premuto");
+  u8g2.setFont(u8g2_font_helvR10_tf);
+  drawCenteredUTF8(102, "per aprire la finestra di aggiornamento OTA");
+
+  uint8_t left = (uint8_t)(OTA_HOLD_MS / 1000UL) - g_holdHintSec;
+  snprintf(line, sizeof(line), "%u", (unsigned)left);
+  u8g2.setFont(u8g2_font_helvB24_tf);
+  drawCenteredUTF8(156, line);
+
+  // Barra di avanzamento
+  const int16_t px = 60, py = 176, pw = SCREEN_WIDTH - 120, ph = 18;
+  u8g2.drawFrame(px, py, pw, ph);
+  int16_t fill = (int16_t)((pw - 4) * (uint32_t)g_holdHintSec / (OTA_HOLD_MS / 1000UL));
+  u8g2.drawBox(px + 2, py + 2, fill, ph - 4);
+
+  u8g2.setFont(u8g2_font_helvR10_tf);
+  drawCenteredUTF8(222, "Lascia il tasto per annullare");
+
+  u8g2.drawHLine(0, 252, SCREEN_WIDTH);
+  u8g2.drawHLine(0, 253, SCREEN_WIDTH);
+  u8g2.setFont(u8g2_font_helvR08_tf);
+  drawCenteredUTF8(272, "Usa KEY o BOOT, non PWR:");
+  drawCenteredUTF8(290, "tenendo premuto PWR la scheda si spegne");
+  u8g2.sendBuffer();
+}
+
 void drawCriticalBatteryScreen() {
   u8g2.clearBuffer();
   char line[64];
@@ -2020,6 +2146,14 @@ void renderScreen() {
     drawOtaWindowScreen();
     return;
   }
+  if (g_holdHintSec > 0) {
+    drawHoldHintScreen();
+    return;
+  }
+  if (chargeSplashActive()) {
+    drawChargingScreen();
+    return;
+  }
   u8g2.clearBuffer();
   drawCommonHeader();
 
@@ -2349,11 +2483,26 @@ void pollButton(ButtonTracker& btn) {
         btn.longPressFired = false;
         btn.veryLongFired  = false;
         btn.ignoreRelease  = false;
+      } else if (btn.veryLongFired) {
+        btn.ignoreRelease = false;              // Rilascio dopo l'apertura della finestra OTA
+      } else if (btn.longPressFired) {
+        // Rilasciato tra 2 e 5 s: rinfresco dei registri del pannello (prima avveniva a 2 s,
+        // a tasto ancora premuto, e lo schermo lampeggiava a meta' della pressione per l'OTA)
+        btn.ignoreRelease = false;
+        g_holdHintSec = 0;
+        refreshDisplayRegisters();
       } else if (btn.ignoreRelease) {
         btn.ignoreRelease = false;              // Rilascio del tasto che ha risvegliato il display
-      } else if (!btn.longPressFired) {
+        if (g_holdHintSec) { g_holdHintSec = 0; sysState.needsRedraw = true; }
+      } else {
+        if (g_holdHintSec) { g_holdHintSec = 0; sysState.needsRedraw = true; }
         if (otaUi.phase == OTA_PHASE_ERROR) {   // Un tasto chiude subito la schermata di errore OTA
           closeOtaScreen();
+          return;
+        }
+        if (chargeSplashActive()) {             // Un tasto chiude subito la schermata "In carica"
+          g_chargeSplashUntilMs = 0;
+          sysState.needsRedraw  = true;
           return;
         }
         if (g_otaWindowActive && otaUi.phase == OTA_PHASE_IDLE) {
@@ -2365,14 +2514,22 @@ void pollButton(ButtonTracker& btn) {
       }
     } else if (btn.stableState == LOW) {
       uint32_t held = (uint32_t)(now - btn.pressStartMs);
-      if (!btn.longPressFired && held >= 2000UL) {
-        btn.longPressFired = true;
-        refreshDisplayRegisters();
-      }
-      if (!btn.veryLongFired && held >= 5000UL) {
-        btn.veryLongFired  = true;
-        btn.longPressFired = true;
-        openOtaWindow();                        // 5 s: finestra per l'aggiornamento OTA
+      if (!btn.veryLongFired) {
+        g_lastUserActivityMs = now;             // A batteria resta sveglio finche' il tasto e' premuto
+        if (!btn.longPressFired && held >= 2000UL) btn.longPressFired = true;
+        if (held >= OTA_HOLD_MS) {
+          btn.veryLongFired  = true;
+          btn.longPressFired = true;
+          g_holdHintSec      = 0;
+          if (g_otaWindowActive) sysState.needsRedraw = true;
+          else                   openOtaWindow();   // 5 s: finestra per l'aggiornamento OTA
+        } else if (held >= 1000UL && otaUi.phase == OTA_PHASE_IDLE && !g_otaWindowActive) {
+          uint8_t sec = (uint8_t)(held / 1000UL);   // Conto alla rovescia a schermo
+          if (sec != g_holdHintSec) {
+            g_holdHintSec        = sec;
+            sysState.needsRedraw = true;
+          }
+        }
       }
     }
   }
@@ -2778,6 +2935,7 @@ void onPowerSourceChanged(uint8_t oldSrc, uint8_t newSrc) {
   updateBatterySession();
   power.statusDirty    = true;
   sysState.needsRedraw = true;
+  if (newSrc == PSRC_USB && oldSrc != PSRC_USB) startChargeSplash();
   Serial.printf("[PWR] Alimentazione: %u -> %s | Modalita': %s\n", oldSrc, powerSourceText(),
                 power.runMode == RUN_ECO ? "risparmio" : "continua");
 
@@ -2905,6 +3063,30 @@ bool declineOver(uint8_t n, uint16_t minDropMv) {
   uint32_t startAvg = ((uint32_t)power.longRing[first] + power.longRing[first + 1]) / 2;
   uint32_t endAvg   = ((uint32_t)power.longRing[power.longCount - 1] + power.longRing[power.longCount - 2]) / 2;
   return startAvg >= endAvg + minDropMv;
+}
+
+void startChargeSplash() {
+  if (!batteryPresent()) return;
+  g_chargeSplashUntilMs = millis() + CHARGE_SPLASH_MS;
+  if (g_chargeSplashUntilMs == 0) g_chargeSplashUntilMs = 1;
+  sysState.needsRedraw = true;
+}
+
+// Fotogrammi dell'animazione: schermata "In carica" e icona nell'header durante la carica
+void handleChargeAnimation() {
+  uint32_t now = millis();
+  if (chargeSplashActive() && (int32_t)(now - g_chargeSplashUntilMs) >= 0) {
+    g_chargeSplashUntilMs = 0;
+    sysState.needsRedraw  = true;
+    return;
+  }
+  bool animating = chargeSplashActive() ||
+                   (isCharging() && power.runMode == RUN_CONTINUOUS && otaUi.phase == OTA_PHASE_IDLE);
+  static uint32_t lastFrame = 0;
+  if (animating && (now / CHARGE_ANIM_FRAME_MS) != lastFrame) {
+    lastFrame = now / CHARGE_ANIM_FRAME_MS;
+    sysState.needsRedraw = true;
+  }
 }
 
 bool isNightHour(int hour) {
@@ -3148,6 +3330,8 @@ void setup() {
 
   // Batteria misurata prima di accendere la radio (tensione a riposo)
   initPowerSource();
+  // USB rilevata al risveglio dal risparmio (o all'avvio): schermata "In carica"
+  if (power.source == PSRC_USB) startChargeSplash();
 
   uint32_t macLow = (uint32_t)(ESP.getEfuseMac() & 0xFFFFFFFFULL);
   snprintf(g_mqttClientId, sizeof(g_mqttClientId), "%s_%08lX",
@@ -3213,6 +3397,7 @@ void loop() {
 
   handleOtaErrorScreen();
   handleOtaWindow();
+  handleChargeAnimation();
 
   if (sysState.needsRedraw && renderAllowedNow()) {
     sysState.needsRedraw = false;

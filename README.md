@@ -129,7 +129,7 @@ Il valore è pubblicato anche su MQTT (`autonomy_h`, `autonomy_src`). Se misuri 
 Quando il display capisce di essere alimentato solo dalla batteria entra in **modalità risparmio**:
 
 1. Si risveglia dal deep sleep ogni 10 minuti, **allineato al momento in cui la stazione pubblica i dati** (usa `ts` e `interval` del report diagnostico, più 40 s di margine), così mostra sempre dati appena arrivati.
-2. Misura la batteria a radio spenta, si collega al Wi-Fi riusando canale e BSSID memorizzati (niente scansione), legge i messaggi *retained* di MQTT, ridisegna la pagina meteo, pubblica il suo stato e torna a dormire. Un risveglio dura in genere 2-4 secondi.
+2. Misura la batteria a radio spenta, si collega al Wi-Fi riusando canale, BSSID e indirizzo IP del DHCP memorizzati (niente scansione e niente DHCP; l'indirizzo si rinnova ogni 4 ore), con potenza di trasmissione ridotta se il segnale è forte, legge i messaggi *retained* di MQTT, ridisegna la pagina meteo, pubblica il suo stato e torna a dormire. Un risveglio dura in genere 2-4 secondi.
 3. **Il pannello conserva l'immagine durante il sonno**: le linee CS e RST restano bloccate a livello alto e il controller resta in Low Power Mode, quindi la schermata non si spegne e non lampeggia al risveglio. Una volta al giorno il pannello viene reinizializzato completamente.
 4. Gli ultimi dati ricevuti restano nella RTC memory: se al risveglio il Wi-Fi non c'è, il display ridisegna comunque i dati con l'orario corretto e l'avviso "WiFi ESP assente".
 
@@ -235,6 +235,8 @@ mqtt:
 | `BATTERY_NIGHT_INTERVAL_MIN` | `30` | Intervallo di notte, `0` per disattivare |
 | `BATTERY_NIGHT_START_HOUR` / `END_HOUR` | `23` / `6` | Fascia notturna in ora locale |
 | `BATTERY_SYNC_TO_STATION` | `1` | Allinea i risvegli alla pubblicazione della stazione |
+| `BATTERY_IP_CACHE` / `BATTERY_IP_CACHE_HOURS` | `1` / `4` | Riusa l'indirizzo dato dal DHCP e lo rinnova ogni 4 ore (se la connessione fallisce torna subito al DHCP) |
+| `BATTERY_LOW_TX_POWER` / `BATTERY_LOW_TX_RSSI_DBM` | `1` / `-60` | Trasmette a 11 dBm invece di 19,5 quando l'ultimo segnale era almeno -60 dBm (piena potenza se la connessione fallisce e durante l'OTA) |
 | `BATTERY_INTERACTIVE_SEC` | `60` | Quanto resta sveglio dopo un tasto |
 | `OTA_WINDOW_MIN` | `10` | Durata della finestra OTA |
 | `BATT_LOW_PCT` / `BATT_ALERT_PCT` | `20` / `10` | Soglie per diradare i risvegli e per l'avviso nell'header |

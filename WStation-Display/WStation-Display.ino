@@ -122,6 +122,12 @@ const uint16_t MQTT_MAX_PAYLOAD            = 2048;                // Report diag
 #define POWER_USB_SENSE_PIN          -1
 // Ogni quanto si risveglia a batteria per aggiornare i dati (la stazione pubblica ogni ~10 min)
 #define BATTERY_WAKE_INTERVAL_MIN    10
+// A batteria riusa l'indirizzo dato dal DHCP (rinnovato ogni BATTERY_IP_CACHE_HOURS ore)
+#define BATTERY_IP_CACHE             1
+#define BATTERY_IP_CACHE_HOURS       4
+// A batteria, con segnale forte (RSSI >= soglia), trasmette a potenza ridotta
+#define BATTERY_LOW_TX_POWER         1
+#define BATTERY_LOW_TX_RSSI_DBM      (-60)
 // Di notte si aggiorna meno spesso (0 = disattivato). Fascia oraria [inizio, fine) in ora locale.
 #define BATTERY_NIGHT_INTERVAL_MIN   30
 #define BATTERY_NIGHT_START_HOUR     23
@@ -359,7 +365,7 @@ struct PowerState {
 
 // Dati conservati nella RTC memory: sopravvivono al deep sleep e ai riavvii software
 // (non allo spegnimento). Servono a ridisegnare subito l'ultima schermata al risveglio.
-#define RTC_STATE_MAGIC      0x57445304UL
+#define RTC_STATE_MAGIC      0x57445305UL
 #define TREND_SAMPLES        24     // Un campione per messaggio meteo (~10 min): circa 4 ore
 #define RTC_WEATHER_MAX      512
 #define RTC_DIAG_MAX         1600
@@ -409,6 +415,11 @@ struct RtcState {
   uint32_t battEnterEpoch;       // Passaggio a batteria (0 = non a batteria)
   uint16_t ecoAwakeMsAvg;        // Durata media di un risveglio
   uint16_t ecoSleepSecAvg;       // Durata media di un sonno
+  // Indirizzo ottenuto dal DHCP, riusato ai risvegli a batteria (niente DHCP: ~0,5-2 s in meno)
+  uint8_t  ipCacheValid;
+  uint8_t  ipAddr[4], ipGw[4], ipMask[4], ipDns[4];
+  uint32_t ipCacheEpoch;         // Ultimo DHCP completo (UTC)
+  int8_t   lastRssi;             // RSSI dell'ultima connessione (0 = ignoto): decide la potenza TX
 };
 
 // ============================================================================
@@ -441,6 +452,8 @@ uint32_t g_learnUntilMs          = 0;      // Fine dell'osservazione all'avvio a
 bool     g_interactive           = false;  // Risveglio/uso con i tasti: il display resta sveglio
 uint32_t g_lastUserActivityMs    = 0;
 uint32_t g_wakeStartMs           = 0;
+bool     g_usingCachedIp         = false;  // Connessione con l'indirizzo del DHCP memorizzato
+bool     g_lowTxPower            = false;  // Potenza di trasmissione ridotta in questo risveglio
 bool     g_wifiFastAttempt       = false;  // Connessione rapida (canale e BSSID memorizzati)
 bool     g_ntpStartedThisBoot    = false;
 bool     g_firstWeatherSinceConn = true;   // Il primo messaggio dopo la connessione e' "retained"
@@ -2653,6 +2666,10 @@ void openOtaWindow() {
   g_otaWindowUntilMs  = millis() + (uint32_t)OTA_WINDOW_MIN * 60UL * 1000UL;
   noteUserActivity();
   applyWifiSleepMode();
+  if (g_lowTxPower) {                    // Trasferimento OTA a potenza piena
+    WiFi.setTxPower(WIFI_POWER_19_5dBm);
+    g_lowTxPower = false;
+  }
   if (sysState.wifiConnected) initArduinoOTA();
   power.statusDirty    = true;
   sysState.needsRedraw = true;
@@ -2706,6 +2723,18 @@ void handleWiFiAndNtp() {
       rtcState.wifiChannel    = (uint8_t)WiFi.channel();
       memcpy(rtcState.wifiBssid, WiFi.BSSID(), 6);
       rtcState.wifiFailStreak = 0;
+      rtcState.lastRssi       = (int8_t)WiFi.RSSI();
+      if (!g_usingCachedIp && STATIC_IP[0] == '\0') {
+        // Indirizzo appena ottenuto dal DHCP: memorizzato per i prossimi risvegli
+        time_t nowEpoch = 0;
+        IPAddress gw = WiFi.gatewayIP(), mask = WiFi.subnetMask(), dns = WiFi.dnsIP();
+        for (uint8_t i = 0; i < 4; i++) {
+          rtcState.ipAddr[i] = ip[i]; rtcState.ipGw[i] = gw[i];
+          rtcState.ipMask[i] = mask[i]; rtcState.ipDns[i] = dns[i];
+        }
+        rtcState.ipCacheValid = (ip[0] != 0 && gw[0] != 0) ? 1 : 0;
+        rtcState.ipCacheEpoch = isSystemTimeValid(nullptr, &nowEpoch) ? (uint32_t)nowEpoch : 0;
+      }
       lastMqttAttemptMs = millis() - MQTT_RETRY_INTERVAL_MS;   // Connessione MQTT subito
 
       if (!sysState.ntpConfigured && ntpSyncNeeded()) {
@@ -2740,6 +2769,12 @@ void handleWiFiAndNtp() {
         g_wifiFastAttempt   = false;
         rtcState.wifiValid  = 0;
         Serial.println("[WIFI] Connessione rapida fallita, scansione completa...");
+      }
+      dropCachedIp("Wi-Fi non collegato");
+      if (g_lowTxPower) {                 // Al nuovo tentativo potenza piena
+        rtcState.lastRssi = 0;
+        g_lowTxPower = false;
+        WiFi.setTxPower(WIFI_POWER_19_5dBm);
       }
 
       if (sysState.wifiFailCount >= WIFI_MAX_FAILS_BEFORE_RESET) {
@@ -2782,6 +2817,49 @@ void applyStaticIp() {
   WiFi.config(ip, gw, mask, dns);
 }
 
+// Indirizzo del DHCP memorizzato: valido se recente e con l'orologio affidabile
+void applyCachedIp() {
+  g_usingCachedIp = false;
+#if BATTERY_IP_CACHE
+  if (power.runMode != RUN_ECO || STATIC_IP[0] != '\0' || !rtcState.ipCacheValid) return;
+  time_t nowEpoch = 0;
+  if (!isSystemTimeValid(nullptr, &nowEpoch)) return;
+  if ((uint32_t)nowEpoch < rtcState.ipCacheEpoch ||
+      (uint32_t)nowEpoch - rtcState.ipCacheEpoch >= (uint32_t)BATTERY_IP_CACHE_HOURS * 3600UL) {
+    Serial.println("[WIFI] Rinnovo dell'indirizzo con il DHCP");
+    return;
+  }
+  IPAddress ip(rtcState.ipAddr[0], rtcState.ipAddr[1], rtcState.ipAddr[2], rtcState.ipAddr[3]);
+  IPAddress gw(rtcState.ipGw[0], rtcState.ipGw[1], rtcState.ipGw[2], rtcState.ipGw[3]);
+  IPAddress mask(rtcState.ipMask[0], rtcState.ipMask[1], rtcState.ipMask[2], rtcState.ipMask[3]);
+  IPAddress dns(rtcState.ipDns[0], rtcState.ipDns[1], rtcState.ipDns[2], rtcState.ipDns[3]);
+  if (WiFi.config(ip, gw, mask, dns)) g_usingCachedIp = true;
+#endif
+}
+
+// Torna al DHCP (indirizzo memorizzato non piu' valido)
+void dropCachedIp(const char* why) {
+  rtcState.ipCacheValid = 0;
+  if (!g_usingCachedIp) return;
+  g_usingCachedIp = false;
+  Serial.printf("[WIFI] Indirizzo memorizzato scartato (%s): uso il DHCP\n", why);
+  WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0));
+}
+
+// Potenza TX ridotta solo a batteria e con un segnale forte all'ultima connessione
+void applyTxPower() {
+  g_lowTxPower = false;
+#if BATTERY_LOW_TX_POWER
+  if (power.runMode == RUN_ECO && !g_otaWindowActive && rtcState.lastRssi != 0 &&
+      rtcState.lastRssi >= BATTERY_LOW_TX_RSSI_DBM) {
+    WiFi.setTxPower(WIFI_POWER_11dBm);
+    g_lowTxPower = true;
+    return;
+  }
+#endif
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
+}
+
 // Primo tentativo: a batteria con canale e BSSID memorizzati salta la scansione (~1-2 s in meno)
 void startWifi() {
   WiFi.persistent(false);
@@ -2789,6 +2867,8 @@ void startWifi() {
   WiFi.setAutoReconnect(false);
   applyWifiSleepMode();
   applyStaticIp();
+  applyCachedIp();
+  applyTxPower();
   if (power.runMode == RUN_ECO && rtcState.wifiValid && rtcState.wifiChannel > 0) {
     g_wifiFastAttempt = true;
     WiFi.begin(WIFI_SSID, WIFI_PASS, rtcState.wifiChannel, rtcState.wifiBssid, true);
@@ -2830,6 +2910,10 @@ void handleMqtt() {
               ? mqttClient.connect(g_mqttClientId, MQTT_USER, MQTT_PASS)
               : mqttClient.connect(g_mqttClientId);
 
+    if (!ok && g_usingCachedIp) {
+      // Broker irraggiungibile con l'indirizzo memorizzato: al prossimo risveglio di nuovo DHCP
+      rtcState.ipCacheValid = 0;
+    }
     if (ok) {
       g_firstWeatherSinceConn = true;
       g_firstDiagSinceConn    = true;

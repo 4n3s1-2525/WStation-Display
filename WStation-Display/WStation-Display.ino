@@ -346,7 +346,7 @@ struct PowerState {
   uint8_t  shortIdx        = 0;
   uint8_t  riseStreak      = 0;
   uint8_t  dropStreak      = 0;
-  uint16_t longRing[10]    = {0};
+  uint16_t longRing[18]    = {0};
   uint8_t  longCount       = 0;
   uint32_t lastLongMs      = 0;
   bool     statusDirty     = true;  // Stato da ripubblicare su MQTT
@@ -354,7 +354,7 @@ struct PowerState {
 
 // Dati conservati nella RTC memory: sopravvivono al deep sleep e ai riavvii software
 // (non allo spegnimento). Servono a ridisegnare subito l'ultima schermata al risveglio.
-#define RTC_STATE_MAGIC      0x57445303UL
+#define RTC_STATE_MAGIC      0x57445304UL
 #define TREND_SAMPLES        24     // Un campione per messaggio meteo (~10 min): circa 4 ore
 #define RTC_WEATHER_MAX      512
 #define RTC_DIAG_MAX         1600
@@ -400,7 +400,8 @@ struct RtcState {
   uint8_t  trendHead;            // Indice del prossimo campione da scrivere
   // Sessione a batteria (stima dell'autonomia)
   uint8_t  battStartPct;
-  uint32_t battStartEpoch;       // Inizio del funzionamento a batteria (0 = non a batteria)
+  uint32_t battStartEpoch;       // Inizio della misura del consumo (0 = non ancora)
+  uint32_t battEnterEpoch;       // Passaggio a batteria (0 = non a batteria)
   uint16_t ecoAwakeMsAvg;        // Durata media di un risveglio
   uint16_t ecoSleepSecAvg;       // Durata media di un sonno
 };
@@ -430,7 +431,8 @@ PowerState power;
 esp_reset_reason_t       g_resetReason   = ESP_RST_UNKNOWN;
 esp_sleep_wakeup_cause_t g_wakeCause     = ESP_SLEEP_WAKEUP_UNDEFINED;
 bool     g_fromDeepSleep         = false;
-uint16_t g_bootRestMv            = 0;      // Tensione a riposo misurata all'avvio, radio spenta
+uint16_t g_bootRestMv            = 0;
+uint32_t g_learnUntilMs          = 0;      // Fine dell'osservazione all'avvio a freddo (0 = nessuna)      // Tensione a riposo misurata all'avvio, radio spenta
 bool     g_interactive           = false;  // Risveglio/uso con i tasti: il display resta sveglio
 uint32_t g_lastUserActivityMs    = 0;
 uint32_t g_wakeStartMs           = 0;
@@ -447,13 +449,16 @@ bool     g_otaWindowActive       = false;
 uint32_t g_otaWindowUntilMs      = 0;
 
 const uint32_t BATT_SAMPLE_INTERVAL_MS   = 10UL * 1000UL;
-const uint32_t BATT_LONG_SAMPLE_MS       = 20UL * 60UL * 1000UL;
+const uint32_t BATT_LONG_SAMPLE_MS       = 10UL * 60UL * 1000UL;
+const uint32_t BATT_LEARN_MS             = 3UL * 60UL * 1000UL;  // Avvio a freddo: osservazione prima del risparmio
+const uint32_t BATT_MEASURE_DELAY_SEC    = 2UL * 3600UL;  // La misura del consumo parte dopo l'assestamento della cella
 const uint16_t BATT_ABSENT_MV            = 2500;  // Sotto: nessuna batteria inserita
 const uint16_t BATT_USB_HOLD_MV          = 4180;  // Sopra: il caricatore tiene la cella a 4.2 V
 const uint16_t BATT_CHARGE_RISE_MV       = 25;    // Aumento a riposo tra due risvegli = in carica
 const uint16_t BATT_RELAX_MARGIN_MV      = 20;    // Recupero della cella dopo un periodo sotto carico
 const uint16_t BATT_UNPLUG_DROP_MV       = 40;    // Calo improvviso = USB scollegata
 const uint16_t BATT_SLOW_DECLINE_MV      = 15;    // Calo costante in 3 ore = a batteria
+const uint16_t BATT_HOUR_DECLINE_MV      = 20;    // Calo costante in 1 ora = a batteria
 const uint32_t ECO_MAX_AWAKE_MS          = 15000UL;  // Risveglio senza tasti: tempo massimo acceso
 const uint32_t ECO_RETAINED_WAIT_MS      = 1500UL;   // Attesa dei messaggi retained dopo la subscribe
 const uint32_t ECO_WIFI_RETRY_MS         = 5000UL;
@@ -907,7 +912,8 @@ void initPowerSource() {
   } else if (rtcOk) {
     src = rtcState.powerSource;                 // Riavvio software (es. dopo un OTA): come prima
   } else {
-    src = PSRC_UNKNOWN;                         // Avvio a freddo: si osserva la tensione
+    src = PSRC_UNKNOWN;                         // Avvio a freddo: si osserva la tensione per 3 minuti,
+    g_learnUntilMs = millis() + BATT_LEARN_MS;  // poi, senza segni di carica, si passa al risparmio
   }
 #endif
   power.source  = src;
@@ -923,13 +929,19 @@ void initPowerSource() {
 // Stima dell'autonomia residua
 // ---------------------------------------------------------------------------
 // Tiene traccia dell'inizio del funzionamento a batteria (per misurare il consumo reale)
+// La misura parte 2 ore dopo il passaggio a batteria: appena staccata dal caricatore la cella
+// perde in fretta qualche decina di mV (assestamento), che falserebbe il consumo misurato.
 void updateBatterySession() {
   if (power.source != PSRC_BATTERY) {
+    rtcState.battEnterEpoch = 0;
     rtcState.battStartEpoch = 0;
     return;
   }
   time_t nowEpoch = 0;
-  if (rtcState.battStartEpoch == 0 && isSystemTimeValid(nullptr, &nowEpoch)) {
+  if (!isSystemTimeValid(nullptr, &nowEpoch)) return;
+  if (rtcState.battEnterEpoch == 0) rtcState.battEnterEpoch = (uint32_t)nowEpoch;
+  if (rtcState.battStartEpoch == 0 &&
+      (uint32_t)nowEpoch >= rtcState.battEnterEpoch + BATT_MEASURE_DELAY_SEC) {
     rtcState.battStartEpoch = (uint32_t)nowEpoch;
     rtcState.battStartPct   = power.pct;
   }
@@ -939,7 +951,7 @@ void updateBatterySession() {
 // della carica (almeno 12 ore e 5 punti percentuali a batteria), altrimenti dal modello di consumo.
 int32_t estimateAutonomyHours(bool& measured) {
   measured = false;
-  if (power.source != PSRC_BATTERY && power.source != PSRC_UNKNOWN) return -1;
+  if (power.source != PSRC_BATTERY) return -1;   // In USB o alimentazione ancora da rilevare
   if (!batteryPresent()) return -1;
 
   time_t nowEpoch = 0;
@@ -2801,24 +2813,23 @@ void handleBatterySampling() {
       src = PSRC_USB;
     } else if (src != PSRC_BATTERY && power.dropStreak >= 3) {
       src = PSRC_BATTERY;
+    } else if (src == PSRC_UNKNOWN && g_learnUntilMs != 0 && (int32_t)(now - g_learnUntilMs) >= 0) {
+      // Accensione da spento senza segni di carica: si considera batteria (al primo risveglio,
+      // se la tensione sale perche' in realta' c'e' l'USB, si torna alla modalita' continua)
+      src = PSRC_BATTERY;
     }
+    if (src != PSRC_UNKNOWN) g_learnUntilMs = 0;
 
-    // Andamento lungo: un campione ogni 20 minuti, 10 campioni = 3 ore
+    // Andamento lungo: un campione ogni 10 minuti, 18 campioni = 3 ore
     if ((uint32_t)(now - power.lastLongMs) >= BATT_LONG_SAMPLE_MS) {
       power.lastLongMs = now;
-      if (power.longCount == 10) {
+      if (power.longCount == 18) {
         memmove(power.longRing, power.longRing + 1, sizeof(power.longRing) - sizeof(power.longRing[0]));
-        power.longCount = 9;
+        power.longCount = 17;
       }
       power.longRing[power.longCount++] = power.mv;
-      if (src != PSRC_BATTERY && power.longCount == 10) {
-        bool neverRose = true;
-        for (uint8_t i = 1; i < 10; i++) {
-          if (power.longRing[i] > power.longRing[i - 1] + 5) { neverRose = false; break; }
-        }
-        if (neverRose && power.longRing[0] >= power.longRing[9] + BATT_SLOW_DECLINE_MV) {
-          src = PSRC_BATTERY;
-        }
+      if (src != PSRC_BATTERY && (declineOver(7, BATT_HOUR_DECLINE_MV) || declineOver(18, BATT_SLOW_DECLINE_MV))) {
+        src = PSRC_BATTERY;
       }
     }
   }
@@ -2832,6 +2843,19 @@ void handleBatterySampling() {
     sysState.needsRedraw = true;
     Serial.println("[PWR] Batteria esaurita!");
   }
+}
+
+// Calo costante sugli ultimi n campioni lunghi: confronta le medie dei primi e degli ultimi due
+// (meno sensibile al rumore dell'ADC) e non deve mai esserci una risalita evidente.
+bool declineOver(uint8_t n, uint16_t minDropMv) {
+  if (power.longCount < n || n < 4) return false;
+  uint8_t first = power.longCount - n;
+  for (uint8_t i = first + 1; i < power.longCount; i++) {
+    if (power.longRing[i] > power.longRing[i - 1] + 8) return false;
+  }
+  uint32_t startAvg = ((uint32_t)power.longRing[first] + power.longRing[first + 1]) / 2;
+  uint32_t endAvg   = ((uint32_t)power.longRing[power.longCount - 1] + power.longRing[power.longCount - 2]) / 2;
+  return startAvg >= endAvg + minDropMv;
 }
 
 bool isNightHour(int hour) {

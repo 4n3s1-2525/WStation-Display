@@ -115,7 +115,9 @@ La scheda ha un portabatteria 18650 con caricatore integrato e misura la tension
 A batteria la pagina 3 mostra l'autonomia rimasta (`~20 h`, `~12 g`, `~3 mesi`):
 
 - **stima**: all'inizio viene calcolata da un modello di consumo, con la durata media reale di risvegli e sonni e le correnti `POWER_AWAKE_CURRENT_MA` (90 mA da sveglio) e `POWER_SLEEP_CURRENT_UA` (500 µA in deep sleep, da misurare), sulla capacità `BATT_CAPACITY_MAH` (3000 mAh);
-- **misurata**: dopo almeno 12 ore a batteria e un calo di 5 punti percentuali usa il consumo osservato, che è più affidabile.
+- **misurata**: la misura parte 2 ore dopo il passaggio a batteria (prima la cella appena carica perde qualche decina di mV per assestamento, che falserebbe il calcolo); dopo altre 12 ore e un calo di 5 punti percentuali usa il consumo osservato, che è più affidabile.
+
+Con l'alimentazione ancora "da rilevare" o in modalità sempre accesa l'autonomia non viene mostrata.
 
 Il valore è pubblicato anche su MQTT (`autonomy_h`, `autonomy_src`). Se misuri la corrente in sonno con un multimetro, aggiorna `POWER_SLEEP_CURRENT_UA` per una stima iniziale più precisa.
 
@@ -152,10 +154,10 @@ La scheda non collega a nessun pin la presenza dell'USB, quindi ci sono due poss
 
 - Se la tensione sale tra un risveglio e l'altro (+25 mV), la batteria si sta caricando: USB collegata, si passa alla modalità sempre acceso.
 - Se mentre è acceso la tensione cala di colpo di almeno 40 mV, l'USB è stata scollegata: dopo 60 secondi si passa alla modalità risparmio.
-- Se la tensione cala in modo costante per 3 ore, è a batteria anche se il calo iniziale non si è visto (per esempio USB staccata con la batteria già carica).
-- All'accensione da spento l'alimentazione è "da rilevare" e il display resta sempre acceso finché uno dei casi precedenti non la chiarisce.
+- Se la tensione cala in modo costante (20 mV in un'ora o 15 mV in 3 ore), è a batteria anche se il calo iniziale non si è visto (per esempio USB staccata con la batteria già carica).
+- All'accensione da spento osserva la tensione per 3 minuti: se non vede segni di carica (tensione sopra 4,18 V o in salita) passa alla modalità risparmio.
 
-È una stima: con la batteria già carica e l'USB collegata il display può restare in risparmio (si aggiorna comunque ogni 10 minuti), e dopo aver staccato l'USB con la batteria piena possono servire fino a 3 ore per entrare in risparmio.
+È una stima: con la batteria già carica e l'USB collegata il display può restare in risparmio (si aggiorna comunque ogni 10 minuti, e appena il caricatore riparte torna sempre acceso), e dopo aver staccato l'USB con la batteria piena può servire circa un'ora per entrare in risparmio.
 
 **Con il partitore su GPIO 17 (consigliato)**: rilevamento esatto e immediato, e collegando l'USB il display si risveglia subito.
 

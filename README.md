@@ -146,6 +146,10 @@ Premendo un tasto il display si risveglia subito (mostra la pagina 2), resta nav
 
 **Autonomia (stima da verificare).** Sempre acceso il display assorbe circa 35-40 mA: con una 18650 da 3000 mAh dura 3-4 giorni. In modalità risparmio la parte Wi-Fi costa circa 10 mAh al giorno; il resto dipende dalla corrente della scheda in deep sleep (regolatore, caricatore, sensori, pannello), che non è documentata. Con 0,5 mA in sonno l'autonomia sarebbe di circa 3-4 mesi. Il dato reale si ottiene misurando la corrente in sonno con un multimetro.
 
+### Batteria non inserita
+
+Se il display è alimentato solo dal cavo, senza cella nel portabatteria, la linea della batteria resta "scoperta" e la tensione letta oscilla di centinaia di mV. Il firmware misura questa oscillazione (80 letture in ~15 ms) e i salti tra una lettura e l'altra: oltre 250 mV considera la batteria assente, nasconde l'icona (resta "⚡ USB" nell'header) e in pagina 3 scrive "Batteria: non rilevata". Quando si inserisce una cella la lettura si stabilizza e dopo circa un minuto l'icona ricompare. Il valore misurato è pubblicato su MQTT come `batt_ripple_mv`.
+
 ### Rilevamento dell'USB
 
 La scheda non collega a nessun pin la presenza dell'USB, quindi ci sono due possibilità.

@@ -345,6 +345,10 @@ struct PowerState {
   uint8_t  shortCount      = 0;
   uint8_t  shortIdx        = 0;
   uint8_t  riseStreak      = 0;
+  uint8_t  absentStreak    = 0;     // Letture consecutive "senza cella"
+  uint8_t  presentStreak   = 0;     // Letture consecutive stabili (cella presente)
+  uint16_t rippleMv        = 0;     // Ultima escursione rapida misurata
+  uint16_t lastRawMv       = 0;
   uint8_t  dropStreak      = 0;
   uint16_t longRing[18]    = {0};
   uint8_t  longCount       = 0;
@@ -453,6 +457,11 @@ const uint32_t BATT_LONG_SAMPLE_MS       = 10UL * 60UL * 1000UL;
 const uint32_t BATT_LEARN_MS             = 3UL * 60UL * 1000UL;  // Avvio a freddo: osservazione prima del risparmio
 const uint32_t BATT_MEASURE_DELAY_SEC    = 2UL * 3600UL;  // La misura del consumo parte dopo l'assestamento della cella
 const uint16_t BATT_ABSENT_MV            = 2500;  // Sotto: nessuna batteria inserita
+// Senza cella il caricatore lascia la linea della batteria "scoperta": la tensione letta
+// oscilla di centinaia di mV in pochi ms o salta tra una lettura e l'altra.
+// Una cella vera, anche durante i picchi della radio, resta entro poche decine di mV.
+const uint16_t BATT_ABSENT_RIPPLE_MV     = 250;   // Escursione in ~15 ms oltre cui la cella manca
+const uint16_t BATT_ABSENT_JUMP_MV       = 300;   // Salto tra due letture (10 s) oltre cui la cella manca
 const uint16_t BATT_USB_HOLD_MV          = 4180;  // Sopra: il caricatore tiene la cella a 4.2 V
 const uint16_t BATT_CHARGE_RISE_MV       = 25;    // Aumento a riposo tra due risvegli = in carica
 const uint16_t BATT_RELAX_MARGIN_MV      = 20;    // Recupero della cella dopo un periodo sotto carico
@@ -825,6 +834,19 @@ uint16_t readBatteryMv() {
   return v[4];
 }
 
+// Escursione (max - min) di 80 letture singole in ~15 ms, riportata alla tensione della cella
+uint16_t measureBatteryRipple() {
+  uint32_t mn = UINT32_MAX, mx = 0;
+  for (uint8_t i = 0; i < 80; i++) {
+    uint32_t v = analogReadMilliVolts(BATT_ADC_PIN);
+    if (v < mn) mn = v;
+    if (v > mx) mx = v;
+    delayMicroseconds(150);
+  }
+  float r = (float)(mx - mn) * BATT_DIVIDER_RATIO * BATT_CALIBRATION;
+  return (uint16_t)(r > 6000.0f ? 6000.0f : r);
+}
+
 // Curva di scarica tipica di una cella Li-ion 18650 a basso assorbimento
 uint8_t batteryPercentFromMv(uint16_t mv) {
   static const uint16_t MV[]  = { 3300, 3450, 3610, 3690, 3710, 3730, 3750, 3770, 3790, 3800, 3820,
@@ -845,12 +867,15 @@ uint8_t batteryPercentFromMv(uint16_t mv) {
 }
 
 bool batteryPresent()  { return power.source != PSRC_USB_NO_BATT && power.mv >= BATT_ABSENT_MV; }
+bool batteryLooksAbsent(uint16_t mv, uint16_t ripple) {
+  return mv < BATT_ABSENT_MV || ripple >= BATT_ABSENT_RIPPLE_MV;
+}
 bool onExternalPower() { return power.source == PSRC_USB || power.source == PSRC_USB_NO_BATT; }
 
 const char* powerSourceText() {
   switch (power.source) {
     case PSRC_USB:         return (power.mv >= BATT_USB_HOLD_MV || power.pct >= 99) ? "USB (carica)" : "USB (in carica)";
-    case PSRC_USB_NO_BATT: return "USB (senza batteria)";
+    case PSRC_USB_NO_BATT: return "USB (batteria non rilevata)";
     case PSRC_BATTERY:     return "batteria";
     default:               return "da rilevare";
   }
@@ -885,16 +910,23 @@ void initPowerSource() {
   analogReadResolution(12);
   uint16_t mv = readBatteryMv();
   g_bootRestMv = mv;
+  // Due misure dell'oscillazione: entrambe alte = nessuna cella nel portabatteria
+  uint16_t r1 = measureBatteryRipple();
+  delay(5);
+  uint16_t r2 = measureBatteryRipple();
+  power.rippleMv  = (r1 < r2) ? r1 : r2;
+  power.lastRawMv = mv;
+  bool noCell = batteryLooksAbsent(mv, power.rippleMv);
   power.mv  = mv;
   power.pct = batteryPercentFromMv(mv);
 
   uint8_t src = PSRC_UNKNOWN;
 #if POWER_USB_SENSE_PIN >= 0
-  if (usbSensePresent()) src = (mv < BATT_ABSENT_MV) ? PSRC_USB_NO_BATT : PSRC_USB;
+  if (usbSensePresent()) src = noCell ? PSRC_USB_NO_BATT : PSRC_USB;
   else                   src = PSRC_BATTERY;
 #else
   bool rtcOk = rtcStateValid() && rtcState.powerSource != PSRC_UNKNOWN;
-  if (mv < BATT_ABSENT_MV) {
+  if (noCell) {
     src = PSRC_USB_NO_BATT;                     // Senza batteria si e' accesi solo grazie all'USB
   } else if (g_fromDeepSleep && rtcOk) {
     // Riferimento = minima tensione a riposo dei risvegli precedenti: se sale, sta caricando
@@ -921,6 +953,7 @@ void initPowerSource() {
   power.critical = (src == PSRC_BATTERY) && (mv < BATT_CRITICAL_MV);
   power.lastSampleMs = millis();
   updateBatterySession();
+  Serial.printf("[PWR] Oscillazione lettura batteria: %u mV\n", power.rippleMv);
   Serial.printf("[PWR] Batteria %u mV (%u%%) | Alimentazione: %s | Modalita': %s\n",
                 mv, power.pct, powerSourceText(), power.runMode == RUN_ECO ? "risparmio" : "continua");
 }
@@ -1963,7 +1996,7 @@ void drawDetailsPage() {
   formatAutonomy(estimateAutonomyHours(measured), autoBuf, sizeof(autoBuf));
   const char* modeTxt = (power.runMode == RUN_ECO) ? "Risparmio" : "Sempre acceso";
   if (!batteryPresent()) {
-    snprintf(line, sizeof(line), "Batteria: assente | Alim.: %s | %s", powerSourceText(), modeTxt);
+    snprintf(line, sizeof(line), "Batteria: non rilevata | Alim.: USB | %s", modeTxt);
   } else if (onExternalPower()) {
     snprintf(line, sizeof(line), "Batteria: %.2f V %u%% | Alim.: %s | %s",
              power.mv / 1000.0f, (unsigned)power.pct, powerSourceText(), modeTxt);
@@ -2714,11 +2747,11 @@ void publishDisplayStatus(uint32_t nextWakeSec) {
   snprintf(buf, sizeof(buf),
            "{\"fw\":\"%s\",\"batt_v\":%.2f,\"batt_pct\":%u,\"batt_present\":%s,"
            "\"power\":\"%s\",\"mode\":\"%s\",\"low_battery\":%s,\"ota_window\":%s,"
-           "\"autonomy_h\":%s,\"rssi\":%ld,\"wakes\":%lu,\"next_wake_s\":%lu,\"uptime_s\":%lu}",
+           "\"autonomy_h\":%s,\"batt_ripple_mv\":%u,\"rssi\":%ld,\"wakes\":%lu,\"next_wake_s\":%lu,\"uptime_s\":%lu}",
            FW_VERSION, power.mv / 1000.0f, (unsigned)power.pct, batteryPresent() ? "true" : "false",
            powerSourceKey(), power.runMode == RUN_ECO ? "eco" : "continuous",
            (power.source == PSRC_BATTERY && power.pct <= BATT_LOW_PCT) ? "true" : "false",
-           g_otaWindowActive ? "true" : "false", autoJson,
+           g_otaWindowActive ? "true" : "false", autoJson, (unsigned)power.rippleMv,
            rssi, (unsigned long)rtcState.wakeCount, (unsigned long)nextWakeSec,
            (unsigned long)(millis() / 1000UL));
   if (mqttClient.publish(MQTT_STATUS_TOPIC, buf, true)) {
@@ -2777,10 +2810,26 @@ void handleBatterySampling() {
     sysState.needsRedraw = true;          // Aggiorna l'icona
   }
 
+  // Cella presente o no: oscillazione rapida o salti tra letture successive
+  power.rippleMv = measureBatteryRipple();
+  uint16_t jump  = (power.lastRawMv > 0) ? (uint16_t)abs((int)s - (int)power.lastRawMv) : 0;
+  power.lastRawMv = s;
+  bool looksAbsent = batteryLooksAbsent(s, power.rippleMv) || jump >= BATT_ABSENT_JUMP_MV;
+  if (looksAbsent) {
+    if (power.absentStreak < 255) power.absentStreak++;
+    power.presentStreak = 0;
+  } else {
+    if (power.presentStreak < 255) power.presentStreak++;
+    power.absentStreak = 0;
+  }
+  bool noCell;
+  if (power.source == PSRC_USB_NO_BATT) noCell = (power.presentStreak < 6);   // 1 minuto stabile per riconoscerla
+  else                                  noCell = (power.absentStreak >= 2);
+
   uint8_t src = power.source;
 #if POWER_USB_SENSE_PIN >= 0
   bool usb = usbSensePresent();
-  if (usb) src = (power.mv < BATT_ABSENT_MV) ? PSRC_USB_NO_BATT : PSRC_USB;
+  if (usb) src = noCell ? PSRC_USB_NO_BATT : PSRC_USB;
   else     src = PSRC_BATTERY;
 #else
   // Media dei campioni piu' vecchi dell'anello (2 minuti) come riferimento
@@ -2798,7 +2847,7 @@ void handleBatterySampling() {
   power.shortIdx = (power.shortIdx + 1) % 12;
   if (power.shortCount < 12) power.shortCount++;
 
-  if (power.mv < BATT_ABSENT_MV) {
+  if (noCell) {
     src = PSRC_USB_NO_BATT;
   } else if (src == PSRC_USB_NO_BATT) {
     src = PSRC_USB;                          // Batteria inserita con l'USB collegata

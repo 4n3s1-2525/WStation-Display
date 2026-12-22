@@ -38,8 +38,18 @@
 #include <esp_system.h>
 #include <driver/gpio.h>
 #include <driver/rtc_io.h>
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  #include <esp32-hal-periman.h>
+  #include <esp_adc/adc_oneshot.h>
+  #include <esp32s3/ulp.h>
+  #include <ulp_adc.h>
+  #include <soc/rtc_cntl_reg.h>
+  #include <soc/io_mux_reg.h>
+  #include <soc/usb_serial_jtag_struct.h>
+  #include <esp_rom_sys.h>
+#endif
 
-#define FW_VERSION "1.1.0"
+#define FW_VERSION "1.2.0"
 
 // ============================================================================
 // 1. CONFIGURAZIONE UTENTE (WI-FI, MQTT, OTA, NTP, TEMPISTICHE)
@@ -120,6 +130,12 @@ const uint16_t MQTT_MAX_PAYLOAD            = 2048;                // Report diag
 // Pin che legge la presenza dell'USB tramite un partitore da VBUS (vedi README). -1 = non montato:
 // la presenza dell'USB viene stimata dalla tensione della batteria.
 #define POWER_USB_SENSE_PIN          -1
+// 1 = a batteria il coprocessore ULP misura la cella durante il deep sleep e risveglia il display
+// entro ~2 s da quando si collega il cavo (serve il core esp32 3.x; ignorato con il partitore)
+#define POWER_ULP_PLUG_WAKE          1
+// 1 = riconosce il cavo anche dalle linee dati USB (PC, o caricatore con D+ e D- uniti):
+// serve soprattutto a cella carica, quando la tensione quasi non cambia (core esp32 3.x)
+#define POWER_USB_DATA_DETECT        1
 // Ogni quanto si risveglia a batteria per aggiornare i dati (la stazione pubblica ogni ~10 min)
 #define BATTERY_WAKE_INTERVAL_MIN    10
 // A batteria riusa l'indirizzo dato dal DHCP (rinnovato ogni BATTERY_IP_CACHE_HOURS ore)
@@ -147,6 +163,11 @@ const uint16_t MQTT_MAX_PAYLOAD            = 2048;                // Report diag
 // (es. multimetro 3.95 V e display 3.91 V -> 3.95 / 3.91 = 1.010)
 #define BATT_DIVIDER_RATIO           3.0f
 #define BATT_CALIBRATION             1.000f
+// Sotto carica la tensione letta e' piu' alta di quella vera della cella. Il display misura la
+// differenza quando si collega il cavo; questo valore (mV) vale finche' non l'ha misurata.
+#define BATT_CHARGE_OFFSET_MV        180
+// Velocita' massima con cui puo' salire la percentuale in carica (%/ora)
+#define BATT_CHARGE_MAX_PCT_H        50.0f
 // Stima dell'autonomia: capacita' della cella e correnti medie (da aggiornare se le misuri)
 #define BATT_CAPACITY_MAH            3000
 #define POWER_SLEEP_CURRENT_UA       500    // Scheda in deep sleep (da misurare con un multimetro)
@@ -356,11 +377,31 @@ struct PowerState {
   uint8_t  presentStreak   = 0;     // Letture consecutive stabili (cella presente)
   uint16_t rippleMv        = 0;     // Ultima escursione rapida misurata
   uint16_t lastRawMv       = 0;
+  // Campioni rapidi (0,5 s) per vedere subito il gradino di tensione del cavo
+  uint16_t fastRing[12]    = {0};
+  uint8_t  fastCount       = 0;
+  uint32_t lastFastMs      = 0;
+  uint16_t plugBaseMv      = 0;     // Tensione subito prima di collegare il cavo (0 = ignota)
+  int8_t   dataLines       = -1;    // Cavo visto dalle linee dati: 1 = si', 0 = appena tolto, -1 = non si sa
   uint8_t  dropStreak      = 0;
   uint16_t longRing[18]    = {0};
   uint8_t  longCount       = 0;
   uint32_t lastLongMs      = 0;
+  uint32_t fullSinceMs     = 0;     // Fine carica (0 = in corso)
   bool     statusDirty     = true;  // Stato da ripubblicare su MQTT
+};
+
+// Stato della stima di carica (vedi socOnPlug, socCharging, socOnBattery)
+struct SocState {
+  float    soc;           // Carica stimata (0..100)
+  uint8_t  valid;
+  uint8_t  provisional;   // Stimata senza sapere se il cavo era collegato
+  uint8_t  full;          // Carica terminata
+  uint16_t offsetMv;      // Tensione in piu' dovuta alla corrente di carica, in questa sessione
+  uint16_t learnedMv;     // Stesso valore misurato nelle cariche precedenti (0 = mai)
+  uint16_t plateauMv;     // Massimo raggiunto a tensione costante: se poi cala, la carica e' finita
+  float    dropSec;       // Da quanto la tensione e' sotto il plateau
+  float    restSec;       // Tempo passato a batteria
 };
 
 // Dati conservati nella RTC memory: sopravvivono al deep sleep e ai riavvii software
@@ -419,6 +460,11 @@ struct RtcState {
   uint8_t  ipCacheValid;
   uint8_t  ipAddr[4], ipGw[4], ipMask[4], ipDns[4];
   uint32_t ipCacheEpoch;         // Ultimo DHCP completo (UTC)
+  // Percentuale di carica e sorveglianza del cavo durante il sonno
+  SocState soc;
+  uint32_t socEpoch;             // Ultimo aggiornamento della stima (orologio interno)
+  uint8_t  ulpArmed;             // L'ULP sorvegliava la cella durante l'ultimo sonno
+  uint8_t  ulpFalseWakes;        // Risvegli dell'ULP non confermati, consecutivi
   int8_t   lastRssi;             // RSSI dell'ultima connessione (0 = ignoto): decide la potenza TX
 };
 
@@ -449,6 +495,7 @@ esp_sleep_wakeup_cause_t g_wakeCause     = ESP_SLEEP_WAKEUP_UNDEFINED;
 bool     g_fromDeepSleep         = false;
 uint16_t g_bootRestMv            = 0;
 uint32_t g_learnUntilMs          = 0;      // Fine dell'osservazione all'avvio a freddo (0 = nessuna)      // Tensione a riposo misurata all'avvio, radio spenta
+uint32_t g_lastSocMs             = 0;
 bool     g_interactive           = false;  // Risveglio/uso con i tasti: il display resta sveglio
 uint32_t g_lastUserActivityMs    = 0;
 uint32_t g_wakeStartMs           = 0;
@@ -472,6 +519,7 @@ const uint32_t CHARGE_ANIM_FRAME_MS = 1000UL;  // Il pannello in Low Power Mode 
 uint32_t g_otaWindowUntilMs      = 0;
 
 const uint32_t BATT_SAMPLE_INTERVAL_MS   = 10UL * 1000UL;
+const uint32_t BATT_FAST_SAMPLE_MS       = 500UL;  // Ricerca del gradino di tensione del cavo
 const uint32_t BATT_LONG_SAMPLE_MS       = 10UL * 60UL * 1000UL;
 const uint32_t BATT_LEARN_MS             = 3UL * 60UL * 1000UL;  // Avvio a freddo: osservazione prima del risparmio
 const uint32_t BATT_MEASURE_DELAY_SEC    = 2UL * 3600UL;  // La misura del consumo parte dopo l'assestamento della cella
@@ -484,7 +532,14 @@ const uint16_t BATT_ABSENT_JUMP_MV       = 300;   // Salto tra due letture (10 s
 const uint16_t BATT_USB_HOLD_MV          = 4180;  // Sopra: il caricatore tiene la cella a 4.2 V
 const uint16_t BATT_CHARGE_RISE_MV       = 25;    // Aumento a riposo tra due risvegli = in carica
 const uint16_t BATT_RELAX_MARGIN_MV      = 20;    // Recupero della cella dopo un periodo sotto carico
-const uint16_t BATT_UNPLUG_DROP_MV       = 40;    // Calo improvviso = USB scollegata
+const uint16_t BATT_UNPLUG_DROP_MV       = 40;    // Calo in 2 minuti = USB scollegata
+const uint16_t BATT_STEP_UP_MV           = 45;    // Gradino in salita = cavo collegato (meno, vicino a 4.2 V)
+const uint16_t BATT_STEP_UP_MIN_MV       = 30;
+const uint16_t BATT_STEP_DOWN_MV         = 35;    // Gradino in discesa = cavo scollegato
+const uint16_t BATT_FAST_SPREAD_MV       = 40;    // Campioni piu' dispersi di cosi' = disturbo, non un gradino
+const uint16_t BATT_CV_MV                = 4160;  // Da qui il caricatore tiene la tensione costante
+const uint16_t BATT_LOAD_COMP_MV         = 8;     // Calo della cella con il display acceso a batteria
+const uint32_t BATT_FULL_SETTLE_MS       = 2UL * 3600UL * 1000UL;  // Assestamento della cella a fine carica
 const uint16_t BATT_SLOW_DECLINE_MV      = 15;    // Calo costante in 3 ore = a batteria
 const uint16_t BATT_HOUR_DECLINE_MV      = 20;    // Calo costante in 1 ora = a batteria
 const uint32_t ECO_MAX_AWAKE_MS          = 15000UL;  // Risveglio senza tasti: tempo massimo acceso
@@ -866,29 +921,150 @@ uint16_t measureBatteryRipple() {
   return (uint16_t)(r > 6000.0f ? 6000.0f : r);
 }
 
-// Curva di scarica tipica di una cella Li-ion 18650 a basso assorbimento
-uint8_t batteryPercentFromMv(uint16_t mv) {
-  static const uint16_t MV[]  = { 3300, 3450, 3610, 3690, 3710, 3730, 3750, 3770, 3790, 3800, 3820,
-                                  3840, 3850, 3870, 3910, 3950, 3980, 4020, 4080, 4110, 4150, 4180 };
-  static const uint8_t  PCT[] = {    0,    2,    5,   10,   15,   20,   25,   30,   35,   40,   45,
-                                    50,   55,   60,   65,   70,   75,   80,   85,   90,   95,  100 };
-  const uint8_t n = sizeof(MV) / sizeof(MV[0]);
-  if (mv <= MV[0]) return 0;
-  if (mv >= MV[n - 1]) return 100;
-  for (uint8_t i = 1; i < n; i++) {
-    if (mv <= MV[i]) {
-      uint32_t span = MV[i] - MV[i - 1];
-      uint32_t pos  = mv - MV[i - 1];
-      return (uint8_t)(PCT[i - 1] + ((PCT[i] - PCT[i - 1]) * pos + span / 2) / span);
-    }
+// [SOC-BEGIN] Stima della carica: funzioni senza accesso all'hardware
+// Tensione a riposo di una 18650 NMC/NCA -> carica: media delle curve a circuito aperto pubblicate
+// per LG M50 (Chen 2020) e per una cella NCA (Kim 2011), con 0% a 3,30 V (dove il firmware si
+// ferma) e 100% a 4,18 V. Un punto ogni 5%.
+float batteryPctFromRestMv(float mv) {
+  static const uint16_t MV[21] = { 3300, 3389, 3441, 3485, 3531, 3578, 3618, 3654, 3690, 3727, 3766,
+                                   3803, 3842, 3894, 3940, 3983, 4025, 4061, 4090, 4123, 4180 };
+  if (mv <= MV[0])  return 0.0f;
+  if (mv >= MV[20]) return 100.0f;
+  uint8_t i = 1;
+  while (mv > MV[i]) i++;
+  return 5.0f * ((i - 1) + (mv - MV[i - 1]) / (float)(MV[i] - MV[i - 1]));
+}
+
+// Cavo collegato. baseMv = tensione subito prima (0 = non si conosce, es. accensione con il cavo).
+void socOnPlug(SocState& st, uint16_t baseMv, uint16_t mv) {
+  st.full = 0;
+  st.plateauMv = 0;
+  st.dropSec = 0.0f;
+  uint16_t known = st.learnedMv ? st.learnedMv : BATT_CHARGE_OFFSET_MV;
+  if (baseMv > 0 && mv > baseMv) {
+    uint16_t step = mv - baseMv;
+    if (step < 20)  step = 20;
+    if (step > 350) step = 350;
+    st.offsetMv = step;
+    // Vicino a 4,2 V il caricatore limita gia' la corrente: il gradino non e' rappresentativo
+    if (mv < BATT_CV_MV) st.learnedMv = st.learnedMv ? (uint16_t)((st.learnedMv + step) / 2) : step;
+    if (!st.valid) st.soc = batteryPctFromRestMv(baseMv);
+  } else {
+    st.offsetMv = known;
+    // Senza un valore di partenza affidabile: a tensione costante la cella e' quasi carica
+    if (!st.valid || st.provisional) st.soc = (mv >= BATT_CV_MV) ? 90.0f : batteryPctFromRestMv((float)mv - known);
   }
-  return 100;
+  st.valid = 1;
+  st.provisional = 0;
+}
+
+// In carica: la percentuale puo' solo salire, a una velocita' compatibile con il caricatore
+void socCharging(SocState& st, uint16_t mv, float dtSec) {
+  if (st.full) {
+    st.soc += 0.1f * dtSec;                       // Fine carica: raggiunge il 100% senza salti
+    if (st.soc > 100.0f) st.soc = 100.0f;
+    return;
+  }
+  float maxStep = BATT_CHARGE_MAX_PCT_H * dtSec / 3600.0f;
+  float up = 0.0f;
+  if (mv < BATT_CV_MV && st.plateauMv == 0) {
+    up = batteryPctFromRestMv((float)mv - st.offsetMv) - st.soc;   // Corrente costante
+  } else {
+    // Tensione costante: non dice piu' nulla, la corrente cala in modo esponenziale (~45 min)
+    up = (100.0f - st.soc) * dtSec / 2700.0f;
+    if (mv > st.plateauMv) st.plateauMv = mv;
+    // Il caricatore ha smesso: la cella si assesta poco sotto il plateau
+    st.dropSec = (mv + 10 <= st.plateauMv) ? st.dropSec + dtSec : 0.0f;
+    if (st.dropSec >= 60.0f || st.soc >= 98.9f) st.full = 1;
+  }
+  if (up > maxStep) up = maxStep;
+  if (up > 0.0f) st.soc += up;
+  if (st.soc > 99.0f) st.soc = 99.0f;             // Il 100% compare solo a carica finita
+}
+
+// A batteria. restMv = tensione della cella senza carico. Appena staccato il cavo la tensione e'
+// ancora gonfia: la percentuale resta ferma e segue la curva man mano che la cella si assesta.
+void socOnBattery(SocState& st, uint16_t restMv, float dtSec) {
+  float target = batteryPctFromRestMv(restMv);
+  if (!st.valid) {
+    st.soc = target;
+    st.valid = 1;
+    st.restSec = 0.0f;
+    return;
+  }
+  st.full = 0;
+  st.restSec += dtSec;
+  float diff = target - st.soc;
+  float rate = 4.0f * fabsf(diff);                // %/ora: recupera un quarto d'ora di differenza...
+  if (rate < 10.0f) rate = 10.0f;                 // ...ma almeno 10 punti l'ora
+  float maxStep = rate * dtSec / 3600.0f;
+  if (diff < 0.0f) {
+    st.soc += (-diff < maxStep) ? diff : -maxStep;
+  } else if (diff > 2.0f && st.restSec > 2700.0f) {
+    st.soc += (diff < maxStep) ? diff : maxStep;  // Era sottostimata: corregge solo a cella assestata
+  }
+}
+
+// Gradino di tensione: +1 = in salita (cavo collegato), -1 = in discesa (scollegato), 0 = nessuno.
+// v = ultimi n campioni dal piu' vecchio; gli ultimi 3 devono concordare e superare la mediana
+// degli altri. baseMv riceve quella mediana.
+int8_t detectVoltageStep(const uint16_t* v, uint8_t n, uint16_t* baseMv) {
+  if (n < 6 || n > 12) return 0;
+  uint16_t old[9];
+  uint8_t m = n - 3;
+  for (uint8_t i = 0; i < m; i++) {
+    int8_t j = i - 1;
+    while (j >= 0 && old[j] > v[i]) { old[j + 1] = old[j]; j--; }
+    old[j + 1] = v[i];
+  }
+  uint16_t base = old[m / 2];
+  uint16_t lo = v[m], hi = v[m];
+  for (uint8_t i = m + 1; i < n; i++) {
+    if (v[i] < lo) lo = v[i];
+    if (v[i] > hi) hi = v[i];
+  }
+  *baseMv = base;
+  if (hi - lo > BATT_FAST_SPREAD_MV) return 0;
+  if (lo >= base + plugStepMv(base)) return 1;
+  if (hi + BATT_STEP_DOWN_MV <= base) return -1;
+  return 0;
+}
+
+// Vicino a 4,2 V il caricatore non puo' alzare molto la tensione: la soglia si riduce
+uint16_t plugStepMv(uint16_t restMv) {
+  int32_t t = (4200 - (int32_t)restMv) * 6 / 10;
+  if (t > BATT_STEP_UP_MV)     t = BATT_STEP_UP_MV;
+  if (t < BATT_STEP_UP_MIN_MV) t = BATT_STEP_UP_MIN_MV;
+  return (uint16_t)t;
+}
+// [SOC-END]
+
+// Aggiorna la stima con il tempo trascorso; restituisce true se cambia il numero mostrato
+bool updateSoc(uint16_t restMv, float dtSec) {
+  SocState& st = rtcState.soc;
+  if (power.source == PSRC_USB) {
+    if (!st.valid || st.offsetMv == 0) socOnPlug(st, 0, power.mv);
+    socCharging(st, power.mv, dtSec);
+  } else if (power.source == PSRC_BATTERY) {
+    socOnBattery(st, restMv, dtSec);
+    st.provisional = 0;
+    st.offsetMv = 0;
+  } else if (power.source == PSRC_UNKNOWN && (!st.valid || st.provisional)) {
+    st.soc = batteryPctFromRestMv(restMv);        // Provvisoria finche' non si capisce l'alimentazione
+    st.valid = 1;
+    st.provisional = 1;
+  }
+  rtcState.socEpoch = (uint32_t)time(nullptr);
+  uint8_t pct = (uint8_t)lroundf(st.soc);
+  bool changed = (pct != power.pct);
+  power.pct = pct;
+  return changed;
 }
 
 bool batteryPresent()  { return power.source != PSRC_USB_NO_BATT && power.mv >= BATT_ABSENT_MV; }
 // In carica: USB collegata, cella presente e non ancora piena
 bool isCharging() {
-  return power.source == PSRC_USB && batteryPresent() && power.mv < BATT_USB_HOLD_MV && power.pct < 99;
+  return power.source == PSRC_USB && batteryPresent() && !rtcState.soc.full;
 }
 
 bool chargeSplashActive() {
@@ -913,7 +1089,7 @@ bool onExternalPower() { return power.source == PSRC_USB || power.source == PSRC
 
 const char* powerSourceText() {
   switch (power.source) {
-    case PSRC_USB:         return (power.mv >= BATT_USB_HOLD_MV || power.pct >= 99) ? "USB (carica)" : "USB (in carica)";
+    case PSRC_USB:         return rtcState.soc.full ? "USB (carica)" : "USB (in carica)";
     case PSRC_USB_NO_BATT: return "USB (batteria non rilevata)";
     case PSRC_BATTERY:     return "batteria";
     default:               return "da rilevare";
@@ -937,6 +1113,165 @@ bool usbSensePresent() {
 #endif
 }
 
+#define ULP_PLUG_WAKE   (POWER_ULP_PLUG_WAKE && POWER_USB_SENSE_PIN < 0 && ESP_ARDUINO_VERSION_MAJOR >= 3)
+#define USB_DATA_DETECT (POWER_USB_DATA_DETECT && POWER_USB_SENSE_PIN < 0 && ESP_ARDUINO_VERSION_MAJOR >= 3 && ARDUINO_USB_MODE)
+
+#if ULP_PLUG_WAKE
+// ---------------------------------------------------------------------------
+// Sorveglianza del cavo durante il deep sleep (coprocessore ULP)
+// Ogni 0,5 s l'ULP somma 8 letture della cella e le confronta con un riferimento che segue le
+// variazioni lente. Tre misure di fila oltre la soglia = cavo collegato: risveglia il display.
+// Le variabili stanno in coda ai 512 byte di RTC memory riservati all'ULP.
+// ---------------------------------------------------------------------------
+enum UlpVar : uint8_t { ULP_BASE = 0, ULP_THR, ULP_STREAK, ULP_LAST, ULP_DRIFT, ULP_VAR_COUNT };
+const uint32_t ULP_VARS = 120;                    // Parola RTC della prima variabile (128 riservate)
+
+uint16_t ulpVar(uint8_t v) { return (uint16_t)(RTC_SLOW_MEM[ULP_VARS + v] & 0xFFFF); }
+
+bool startUlpPlugMonitor(uint16_t restMv) {
+  if (rtcState.ulpFalseWakes >= 5) return false;  // Troppi falsi allarmi: restano i risvegli a tempo
+
+  // Unita' dell'ULP (somma di 8 letture grezze) per millivolt di cella
+  uint32_t raw = 0;
+  for (uint8_t i = 0; i < 32; i++) raw += analogRead(BATT_ADC_PIN);
+  if (restMv < BATT_ABSENT_MV || raw == 0) return false;
+  float unitsPerMv = (raw / 4.0f) / restMv;
+  uint16_t thrMv = power.critical ? 20 : plugStepMv(restMv);
+  thrMv += 15 * rtcState.ulpFalseWakes;
+
+  // L'ADC passa dal driver Arduino all'ULP
+  if (!perimanClearPinBus(BATT_ADC_PIN)) return false;
+  ulp_adc_cfg_t cfg = {};
+  cfg.adc_n    = ADC_UNIT_1;
+  cfg.channel  = ADC_CHANNEL_3;                   // GPIO 4
+  cfg.atten    = ADC_ATTEN_DB_12;
+  cfg.width    = ADC_BITWIDTH_12;
+  cfg.ulp_mode = ADC_ULP_MODE_FSM;
+  if (ulp_adc_init(&cfg) != ESP_OK) {
+    Serial.println("[PWR] ULP: ADC non disponibile");
+    return false;
+  }
+
+  enum { L_RUN = 1, L_CALM, L_DOWN, L_SAVE, L_EXIT };
+  const ulp_insn_t program[] = {
+    I_MOVI(R3, ULP_VARS),
+    I_MOVI(R0, 0),
+    I_ADC(R1, 0, ADC_CHANNEL_3), I_ADDR(R0, R0, R1),
+    I_ADC(R1, 0, ADC_CHANNEL_3), I_ADDR(R0, R0, R1),
+    I_ADC(R1, 0, ADC_CHANNEL_3), I_ADDR(R0, R0, R1),
+    I_ADC(R1, 0, ADC_CHANNEL_3), I_ADDR(R0, R0, R1),
+    I_ADC(R1, 0, ADC_CHANNEL_3), I_ADDR(R0, R0, R1),
+    I_ADC(R1, 0, ADC_CHANNEL_3), I_ADDR(R0, R0, R1),
+    I_ADC(R1, 0, ADC_CHANNEL_3), I_ADDR(R0, R0, R1),
+    I_ADC(R1, 0, ADC_CHANNEL_3), I_ADDR(R0, R0, R1),
+    I_ST(R0, R3, ULP_LAST),
+    I_LD(R1, R3, ULP_BASE),
+    I_ADDI(R2, R1, 0),
+    M_BXZ(L_SAVE),                                // Prima misura: diventa il riferimento
+    I_LD(R2, R3, ULP_THR),
+    I_ADDR(R2, R1, R2),
+    I_SUBR(R2, R0, R2),
+    M_BXF(L_CALM),                                // misura < riferimento + soglia
+    I_LD(R2, R3, ULP_STREAK),
+    I_ADDI(R2, R2, 1),
+    I_ST(R2, R3, ULP_STREAK),
+    I_SUBI(R2, R2, 3),
+    M_BXF(L_EXIT),
+    I_RD_REG(RTC_CNTL_LOW_POWER_ST_REG, RTC_CNTL_RDY_FOR_WAKEUP_S, RTC_CNTL_RDY_FOR_WAKEUP_S),
+    I_ANDI(R0, R0, 1),
+    M_BXZ(L_EXIT),                                // Non ancora addormentato: riprova al giro dopo
+    I_WAKE(),
+    I_END(),
+    I_HALT(),
+    M_LABEL(L_CALM),
+    I_MOVI(R2, 0),
+    I_ST(R2, R3, ULP_STREAK),
+    I_LD(R2, R3, ULP_DRIFT),                      // Il riferimento insegue la misura a piccoli passi
+    I_SUBR(R0, R0, R1),
+    M_BXZ(L_EXIT),
+    M_BXF(L_DOWN),
+    I_ADDR(R0, R1, R2),
+    M_BX(L_SAVE),
+    M_LABEL(L_DOWN),
+    I_SUBR(R0, R1, R2),
+    M_LABEL(L_SAVE),
+    I_ST(R0, R3, ULP_BASE),
+    M_LABEL(L_EXIT),
+    I_HALT()
+  };
+  for (uint8_t i = 0; i < ULP_VAR_COUNT; i++) RTC_SLOW_MEM[ULP_VARS + i] = 0;
+  RTC_SLOW_MEM[ULP_VARS + ULP_THR]   = (uint32_t)lroundf(thrMv * unitsPerMv);
+  RTC_SLOW_MEM[ULP_VARS + ULP_DRIFT] = power.critical ? 0 : 1;   // Cella scarica: la carica parte piano
+  size_t size = sizeof(program) / sizeof(program[0]);
+  if (ulp_process_macros_and_load(0, program, &size) != ESP_OK || size > ULP_VARS) return false;
+  ulp_set_wakeup_period(0, 500000);
+  if (ulp_run(0) != ESP_OK) return false;
+  return esp_sleep_enable_ulp_wakeup() == ESP_OK;
+}
+#endif
+
+#if USB_DATA_DETECT
+// Caricatore da muro: unisce D+ (GPIO 20) e D- (GPIO 19). Si pilota D+ e si guarda se D- lo segue
+// a entrambi i livelli. Dura ~0,3 ms e si fa solo quando nessun PC sta usando la porta.
+bool usbDataLinesShorted() {
+  const uint32_t mux19 = REG_READ(IO_MUX_GPIO19_REG), mux20 = REG_READ(IO_MUX_GPIO20_REG);
+  const bool pad = USB_SERIAL_JTAG.conf0.usb_pad_enable;
+  USB_SERIAL_JTAG.conf0.usb_pad_enable = 0;
+  gpio_set_direction(GPIO_NUM_19, GPIO_MODE_INPUT);
+  gpio_set_pull_mode(GPIO_NUM_19, GPIO_PULLDOWN_ONLY);
+  gpio_set_level(GPIO_NUM_20, 0);
+  gpio_set_direction(GPIO_NUM_20, GPIO_MODE_OUTPUT);
+  bool follows = true;
+  for (uint8_t i = 0; i < 3 && follows; i++) {
+    gpio_set_level(GPIO_NUM_20, 1);
+    esp_rom_delay_us(50);
+    follows = gpio_get_level(GPIO_NUM_19) == 1;
+    gpio_set_level(GPIO_NUM_20, 0);
+    esp_rom_delay_us(50);
+    follows = follows && gpio_get_level(GPIO_NUM_19) == 0;
+  }
+  gpio_set_direction(GPIO_NUM_20, GPIO_MODE_DISABLE);
+  gpio_set_direction(GPIO_NUM_19, GPIO_MODE_DISABLE);
+  gpio_set_pull_mode(GPIO_NUM_19, GPIO_FLOATING);
+  REG_WRITE(IO_MUX_GPIO19_REG, mux19);
+  REG_WRITE(IO_MUX_GPIO20_REG, mux20);
+  USB_SERIAL_JTAG.conf0.usb_pad_enable = pad;
+  return follows;
+}
+#endif
+
+// Cavo visto dalle linee dati (circa una volta al secondo): 1 = collegato, 0 = c'era e non c'e'
+// piu', -1 = non si sa (caricatore o cavo senza linee dati). Il "non si sa" lascia decidere alla tensione.
+int8_t pollUsbDataLines() {
+#if USB_DATA_DETECT
+  static uint32_t lastMs = 0;
+  static uint8_t  hits = 0, misses = 0;
+  static bool     wasPc = false;
+  static uint16_t mvWhenSeen = 0;
+  uint32_t now = millis();
+  if (now < 1000UL || (uint32_t)(now - lastMs) < 1000UL) return power.dataLines;
+  lastMs = now;
+  bool pc = HWCDC::isPlugged();                   // Un PC invia un pacchetto SOF ogni millisecondo
+  bool seen = pc || usbDataLinesShorted();
+  if (seen) {
+    misses = 0;
+    wasPc = pc;
+    mvWhenSeen = power.mv;
+    if (hits < 2) hits++;
+    if (hits >= 2) power.dataLines = 1;
+  } else {
+    hits = 0;
+    if (misses < 255) misses++;
+    if (power.dataLines == 1 && misses >= 2) {
+      // Un PC in sospensione tace ma puo' continuare a caricare: serve anche un calo di tensione
+      if (!wasPc || power.mv + 5 <= mvWhenSeen) power.dataLines = 0;
+      else if (misses >= 10)                    power.dataLines = -1;
+    }
+  }
+#endif
+  return power.dataLines;
+}
+
 // Modalita' di funzionamento in base alla politica configurata e alla sorgente
 uint8_t decideRunMode(uint8_t source) {
   if (POWER_MODE_POLICY == 1) return RUN_CONTINUOUS;
@@ -957,19 +1292,36 @@ void initPowerSource() {
   power.lastRawMv = mv;
   bool noCell = batteryLooksAbsent(mv, power.rippleMv);
   power.mv  = mv;
-  power.pct = batteryPercentFromMv(mv);
+  power.pct = 255;                                // Calcolata sotto, quando si conosce la sorgente
 
-  uint8_t src = PSRC_UNKNOWN;
+  uint8_t  src    = PSRC_UNKNOWN;
+  uint16_t baseMv = 0;                            // Tensione prima del cavo, se si e' collegato nel sonno
 #if POWER_USB_SENSE_PIN >= 0
   if (usbSensePresent()) src = noCell ? PSRC_USB_NO_BATT : PSRC_USB;
   else                   src = PSRC_BATTERY;
+  if (g_fromDeepSleep && rtcState.refBattMv > BATT_ABSENT_MV) baseMv = rtcState.refBattMv;
 #else
   bool rtcOk = rtcStateValid() && rtcState.powerSource != PSRC_UNKNOWN;
   if (noCell) {
     src = PSRC_USB_NO_BATT;                     // Senza batteria si e' accesi solo grazie all'USB
   } else if (g_fromDeepSleep && rtcOk) {
     // Riferimento = minima tensione a riposo dei risvegli precedenti: se sale, sta caricando
-    bool rising = rtcState.refBattMv > 0 && mv >= rtcState.refBattMv + BATT_CHARGE_RISE_MV;
+    // (con l'ULP di guardia un cavo collegato nel sonno e' gia' stato visto: soglia piu' prudente)
+    uint16_t riseMv = BATT_CHARGE_RISE_MV + (rtcState.ulpArmed ? 15 : 0);
+    bool rising = rtcState.refBattMv > 0 && mv >= rtcState.refBattMv + riseMv;
+    if (rising) baseMv = rtcState.refBattMv;
+#if ULP_PLUG_WAKE
+    if (g_wakeCause == ESP_SLEEP_WAKEUP_ULP && ulpVar(ULP_LAST) > 0) {
+      // Il riferimento dell'ULP e' nelle stesse unita' della sua ultima misura: ne ricava i millivolt
+      uint16_t ulpBase = (uint16_t)((uint32_t)mv * ulpVar(ULP_BASE) / ulpVar(ULP_LAST));
+      uint16_t ulpStep = (uint16_t)((uint32_t)mv * ulpVar(ULP_THR)  / ulpVar(ULP_LAST));
+      bool confirmed = rtcState.refBattMv == 0 || mv + BATT_RELAX_MARGIN_MV >= rtcState.refBattMv + ulpStep / 2;
+      Serial.printf("[PWR] Risveglio ULP: %u -> %u mV (%s)\n", ulpBase, mv, confirmed ? "cavo collegato" : "non confermato");
+      rising = confirmed;
+      if (confirmed) { baseMv = ulpBase; rtcState.ulpFalseWakes = 0; }
+      else if (rtcState.ulpFalseWakes < 255) rtcState.ulpFalseWakes++;
+    }
+#endif
     // Appena scollegata, una cella carica resta sopra 4.18 V per un po': la soglia assoluta
     // vale solo se prima non si era gia' a batteria
     bool holding = (rtcState.powerSource != PSRC_BATTERY) && mv >= BATT_USB_HOLD_MV;
@@ -991,7 +1343,24 @@ void initPowerSource() {
   power.runMode = decideRunMode(src);
   power.critical = (src == PSRC_BATTERY) && (mv < BATT_CRITICAL_MV);
   power.lastSampleMs = millis();
+
+  // Percentuale: tempo passato dall'ultimo aggiornamento, mai piu' del sonno programmato
+  // (l'orologio interno puo' fare un salto quando si sincronizza)
+  uint32_t nowSec = (uint32_t)time(nullptr);
+  float dt = (rtcState.socEpoch > 0 && nowSec > rtcState.socEpoch) ? (float)(nowSec - rtcState.socEpoch) : 0.0f;
+  if (dt > rtcState.lastSleepSec + 60.0f) dt = rtcState.lastSleepSec + 60.0f;
+  if (src == PSRC_USB && rtcState.powerSource != PSRC_USB) {
+    power.plugBaseMv = baseMv;
+    socOnPlug(rtcState.soc, baseMv, mv);
+    dt = 0.0f;
+  }
+  updateSoc(mv, g_fromDeepSleep ? dt : 0.0f);
+  if (power.pct > 100) power.pct = 0;             // Batteria assente e nessuna stima precedente
+  g_lastSocMs = millis();
   updateBatterySession();
+  Serial.printf("[PWR] Carica %.1f%% (gradino di carica %u mV%s)\n", rtcState.soc.soc,
+                rtcState.soc.learnedMv ? rtcState.soc.learnedMv : BATT_CHARGE_OFFSET_MV,
+                rtcState.soc.learnedMv ? "" : ", predefinito");
   Serial.printf("[PWR] Oscillazione lettura batteria: %u mV\n", power.rippleMv);
   Serial.printf("[PWR] Batteria %u mV (%u%%) | Alimentazione: %s | Modalita': %s\n",
                 mv, power.pct, powerSourceText(), power.runMode == RUN_ECO ? "risparmio" : "continua");
@@ -2978,7 +3347,7 @@ void handleOtaErrorScreen() {
 // Stato del display su MQTT (retained): utile in Home Assistant per batteria e avvisi
 void publishDisplayStatus(uint32_t nextWakeSec) {
   if (!mqttClient.connected()) return;
-  char buf[384];
+  char buf[512];
   long rssi = sysState.wifiConnected ? (long)WiFi.RSSI() : 0L;
   bool measured = false;
   int32_t autoH = estimateAutonomyHours(measured);
@@ -2986,14 +3355,14 @@ void publishDisplayStatus(uint32_t nextWakeSec) {
   if (autoH >= 0) snprintf(autoJson, sizeof(autoJson), "%ld,\"autonomy_src\":\"%s\"", (long)autoH, measured ? "measured" : "estimated");
   else            snprintf(autoJson, sizeof(autoJson), "null");
   snprintf(buf, sizeof(buf),
-           "{\"fw\":\"%s\",\"batt_v\":%.2f,\"batt_pct\":%u,\"batt_present\":%s,"
+           "{\"fw\":\"%s\",\"batt_v\":%.2f,\"batt_pct\":%u,\"batt_present\":%s,\"charging\":%s,"
            "\"power\":\"%s\",\"mode\":\"%s\",\"low_battery\":%s,\"ota_window\":%s,"
-           "\"autonomy_h\":%s,\"batt_ripple_mv\":%u,\"rssi\":%ld,\"wakes\":%lu,\"next_wake_s\":%lu,\"uptime_s\":%lu}",
+           "\"autonomy_h\":%s,\"batt_ripple_mv\":%u,\"charge_step_mv\":%u,\"rssi\":%ld,\"wakes\":%lu,\"next_wake_s\":%lu,\"uptime_s\":%lu}",
            FW_VERSION, power.mv / 1000.0f, (unsigned)power.pct, batteryPresent() ? "true" : "false",
-           powerSourceKey(), power.runMode == RUN_ECO ? "eco" : "continuous",
+           isCharging() ? "true" : "false", powerSourceKey(), power.runMode == RUN_ECO ? "eco" : "continuous",
            (power.source == PSRC_BATTERY && power.pct <= BATT_LOW_PCT) ? "true" : "false",
            g_otaWindowActive ? "true" : "false", autoJson, (unsigned)power.rippleMv,
-           rssi, (unsigned long)rtcState.wakeCount, (unsigned long)nextWakeSec,
+           (unsigned)rtcState.soc.learnedMv, rssi, (unsigned long)rtcState.wakeCount, (unsigned long)nextWakeSec,
            (unsigned long)(millis() / 1000UL));
   if (mqttClient.publish(MQTT_STATUS_TOPIC, buf, true)) {
     power.statusDirty     = false;
@@ -3008,6 +3377,7 @@ void resetPowerHistory() {
   power.dropStreak = 0;
   power.longCount  = 0;
   power.lastLongMs = millis();
+  power.fastCount  = 0;
 }
 
 void onPowerSourceChanged(uint8_t oldSrc, uint8_t newSrc) {
@@ -3016,6 +3386,16 @@ void onPowerSourceChanged(uint8_t oldSrc, uint8_t newSrc) {
   power.runMode = decideRunMode(newSrc);
   power.critical = false;
   resetPowerHistory();
+  if (newSrc == PSRC_USB) {
+    socOnPlug(rtcState.soc, power.plugBaseMv, power.mv);
+  } else if (newSrc == PSRC_BATTERY) {
+    power.plugBaseMv = 0;
+    rtcState.soc.restSec = 0.0f;
+    g_chargeSplashUntilMs = 0;                    // Cavo tolto con la schermata "In carica" ancora aperta
+    rtcState.ulpFalseWakes = 0;
+  }
+  updateSoc(power.mv, 0.0f);
+  g_learnUntilMs = 0;
   updateBatterySession();
   power.statusDirty    = true;
   sysState.needsRedraw = true;
@@ -3034,21 +3414,67 @@ void onPowerSourceChanged(uint8_t oldSrc, uint8_t newSrc) {
   }
 }
 
-// Campionamento periodico (solo da svegli). Senza pin dedicato la presenza dell'USB si stima:
-//  - tensione >= 4.18 V o in salita  -> USB (il caricatore sta lavorando)
-//  - calo improvviso di >= 40 mV      -> USB scollegata durante la carica
-//  - calo lento e costante in 3 ore   -> a batteria (USB scollegata a batteria gia' carica)
+// Ogni 0,5 s: segue la tensione e cerca il gradino che fa il cavo quando si collega o si toglie
+// (3 campioni concordi = ~1,5 s). A cella carica il gradino e' minimo: decidono le linee dati USB.
+void handlePlugDetection() {
+  uint32_t now = millis();
+  if ((uint32_t)(now - power.lastFastMs) < BATT_FAST_SAMPLE_MS) return;
+  power.lastFastMs = now;
+
+  uint16_t s = readBatteryMv();
+  power.mv = (power.mv == 0 || abs((int)s - (int)power.mv) > 300) ? s : (uint16_t)((power.mv * 7UL + s + 4UL) / 8UL);
+  if (power.source == PSRC_USB_NO_BATT) return;   // Senza cella la tensione non dice nulla
+
+  const uint8_t N = sizeof(power.fastRing) / sizeof(power.fastRing[0]);
+  if (power.fastCount == N) {
+    memmove(power.fastRing, power.fastRing + 1, sizeof(power.fastRing) - sizeof(power.fastRing[0]));
+    power.fastCount = N - 1;
+  }
+  power.fastRing[power.fastCount++] = s;
+
+  uint8_t src = power.source;
+  uint16_t baseMv = 0;
+  int8_t step = detectVoltageStep(power.fastRing, power.fastCount, &baseMv);
+#if POWER_USB_SENSE_PIN >= 0
+  if (usbSensePresent() != (src == PSRC_USB)) {
+    delay(20);                                    // Antirimbalzo
+    if (usbSensePresent() != (src == PSRC_USB)) src = usbSensePresent() ? PSRC_USB : PSRC_BATTERY;
+  }
+#else
+  int8_t data = pollUsbDataLines();
+  if (step != 0 && measureBatteryRipple() >= BATT_ABSENT_RIPPLE_MV) step = 0;   // Cella tolta, non cavo
+  if (data == 1) {
+    src = PSRC_USB;
+  } else if (src != PSRC_USB && step > 0) {
+    src = PSRC_USB;
+  } else if (src != PSRC_BATTERY && (step < 0 || data == 0)) {
+    src = PSRC_BATTERY;
+  } else if (src == PSRC_USB && power.plugBaseMv > 0 && power.fastCount == N &&
+             power.mv <= power.plugBaseMv + 5) {
+    src = PSRC_BATTERY;                           // Tornata al livello di prima: falso allarme o cavo tolto
+  }
+  if (data == 0) power.dataLines = -1;            // Transizione gia' considerata
+#endif
+
+  if (src != power.source) {
+    // La media lenta e' in ritardo sul gradino: si riparte dalla tensione attuale
+    power.mv = s;
+    if (src == PSRC_USB) power.plugBaseMv = (step > 0) ? baseMv : 0;
+    onPowerSourceChanged(power.source, src);
+  }
+}
+
+// Ogni 10 s: percentuale, cella presente o no e, senza pin dedicato, i segni lenti che il gradino
+// non ha mostrato (tensione in salita o tenuta a 4,2 V = USB; calo costante in 1-3 ore = batteria)
 void handleBatterySampling() {
   uint32_t now = millis();
   if ((uint32_t)(now - power.lastSampleMs) < BATT_SAMPLE_INTERVAL_MS) return;
   power.lastSampleMs = now;
 
   uint16_t s = readBatteryMv();
-  // Media esponenziale: le variazioni di carico della radio non fanno ballare la percentuale
-  power.mv = (power.mv == 0 || abs((int)s - (int)power.mv) > 300) ? s : (uint16_t)((power.mv * 3UL + s + 2UL) / 4UL);
-  uint8_t newPct = batteryPercentFromMv(power.mv);
-  if (newPct != power.pct) {
-    power.pct = newPct;
+  float dt = (uint32_t)(now - g_lastSocMs) / 1000.0f;
+  g_lastSocMs = now;
+  if (updateSoc(power.mv + (onExternalPower() ? 0 : BATT_LOAD_COMP_MV), dt)) {
     sysState.needsRedraw = true;          // Aggiorna l'icona
   }
 
@@ -3111,6 +3537,15 @@ void handleBatterySampling() {
     }
     if (src != PSRC_UNKNOWN) g_learnUntilMs = 0;
 
+    // A carica finita la tensione cala da sola per un'ora o due anche con il cavo collegato:
+    // in quel periodo il calo lento non dice nulla
+    if (!rtcState.soc.full || src != PSRC_USB) power.fullSinceMs = 0;
+    else if (power.fullSinceMs == 0)           power.fullSinceMs = now ? now : 1;
+    if (power.fullSinceMs != 0 && (uint32_t)(now - power.fullSinceMs) < BATT_FULL_SETTLE_MS) {
+      power.longCount  = 0;
+      power.lastLongMs = now;
+    }
+
     // Andamento lungo: un campione ogni 10 minuti, 18 campioni = 3 ore
     if ((uint32_t)(now - power.lastLongMs) >= BATT_LONG_SAMPLE_MS) {
       power.lastLongMs = now;
@@ -3119,7 +3554,7 @@ void handleBatterySampling() {
         power.longCount = 17;
       }
       power.longRing[power.longCount++] = power.mv;
-      if (src != PSRC_BATTERY && (declineOver(7, BATT_HOUR_DECLINE_MV) || declineOver(18, BATT_SLOW_DECLINE_MV))) {
+      if (src != PSRC_BATTERY && power.dataLines != 1 && (declineOver(7, BATT_HOUR_DECLINE_MV) || declineOver(18, BATT_SLOW_DECLINE_MV))) {
         src = PSRC_BATTERY;
       }
     }
@@ -3127,6 +3562,7 @@ void handleBatterySampling() {
 #endif
 
   if (src != power.source) {
+    power.plugBaseMv = 0;
     onPowerSourceChanged(power.source, src);
   }
   if (power.source == PSRC_BATTERY && power.mv < BATT_CRITICAL_MV && power.runMode == RUN_ECO && !power.critical) {
@@ -3308,6 +3744,13 @@ void enterDeepSleep(uint32_t sleepSec) {
   }
 
   configureWakeSources(sleepSec);
+  rtcState.ulpArmed = 0;
+#if ULP_PLUG_WAKE
+  if (power.source == PSRC_BATTERY) {
+    rtcState.ulpArmed = startUlpPlugMonitor(readBatteryMv()) ? 1 : 0;
+    Serial.printf("[PWR] Sorveglianza del cavo nel sonno: %s\n", rtcState.ulpArmed ? "attiva" : "non disponibile");
+  }
+#endif
   Serial.flush();
   esp_deep_sleep_start();
 }
@@ -3390,6 +3833,9 @@ void setup() {
 #endif
   }
 
+#if ULP_PLUG_WAKE
+  ulp_timer_stop();                               // Da svegli l'ADC serve al firmware
+#endif
   initRtcState();
   if (g_fromDeepSleep) rtcState.wakeCount++;
 
@@ -3464,7 +3910,8 @@ void setup() {
                 POWER_WIFI_MODEM_SLEEP ? "ON" : "OFF",
                 g_lcdLowPower ? "Low Power Mode" : "High Power Mode",
                 !g_fromDeepSleep ? "reset" : keyWake ? "tasto" :
-                (g_wakeCause == ESP_SLEEP_WAKEUP_EXT0) ? "USB" : "timer");
+                (g_wakeCause == ESP_SLEEP_WAKEUP_EXT0) ? "USB" :
+                (g_wakeCause == ESP_SLEEP_WAKEUP_ULP) ? "ULP" : "timer");
 }
 
 void loop() {
@@ -3477,6 +3924,7 @@ void loop() {
   handleWiFiAndNtp();
   handleMqtt();
   handleMaintenanceAndWatchdogs();
+  handlePlugDetection();
   handleBatterySampling();
 
   handleOtaErrorScreen();

@@ -111,7 +111,15 @@ Durante un aggiornamento OTA il modem sleep viene sospeso e il pannello torna in
 
 ## Batteria e modalità risparmio
 
-La scheda ha un portabatteria 18650 con caricatore integrato e misura la tensione della cella su GPIO 4 tramite un partitore 1:3. Il firmware la legge, stima la percentuale con la curva di scarica di una cella Li-ion e la mostra nell'header (icona + percentuale, con un fulmine quando c'è l'USB). Nella pagina 3 trovi tensione, alimentazione e modalità.
+La scheda ha un portabatteria 18650 con caricatore integrato e misura la tensione della cella su GPIO 4 tramite un partitore 1:3. Il firmware la legge, stima la percentuale e la mostra nell'header (icona + percentuale, con un fulmine quando c'è l'USB). Nella pagina 3 trovi tensione, alimentazione e modalità.
+
+### Come viene calcolata la percentuale
+
+- **A batteria** usa la tensione a riposo e la curva di una 18650 NMC/NCA (media delle curve pubblicate per LG M50 e per una cella NCA), con 0% a 3,30 V e 100% a 4,18 V. Una cella di altro tipo può scostarsi di diversi punti.
+- **In carica** la tensione letta è più alta di quella vera, perché il caricatore spinge corrente nella cella. Il display misura il gradino nel momento in cui colleghi il cavo e lo sottrae, quindi la percentuale parte dal valore che c'era prima e sale gradualmente. Vicino a 4,2 V la tensione non dice più nulla e l'avanzamento è stimato con il tempo; il 100% compare solo a carica finita.
+- **Appena staccato il cavo** la tensione resta gonfia per un po': la percentuale rimane ferma e poi segue la cella man mano che si assesta.
+
+Se accendi il display da spento con il cavo già collegato, il gradino non si può misurare e la prima percentuale è approssimativa (`BATT_CHARGE_OFFSET_MV`).
 
 ### Autonomia residua
 
@@ -157,14 +165,14 @@ Se il display è alimentato solo dal cavo, senza cella nel portabatteria, la lin
 
 La scheda non collega a nessun pin la presenza dell'USB, quindi ci sono due possibilità.
 
-**Senza modifiche (default, `POWER_USB_SENSE_PIN -1`)**: il firmware la stima dalla tensione della batteria.
+**Senza modifiche (default, `POWER_USB_SENSE_PIN -1`)**: il firmware lo capisce da questi segnali.
 
-- Se la tensione sale tra un risveglio e l'altro (+25 mV), la batteria si sta caricando: USB collegata, si passa alla modalità sempre acceso.
-- Se mentre è acceso la tensione cala di colpo di almeno 40 mV, l'USB è stata scollegata: dopo 60 secondi si passa alla modalità risparmio.
-- Se la tensione cala in modo costante (20 mV in un'ora o 15 mV in 3 ore), è a batteria anche se il calo iniziale non si è visto (per esempio USB staccata con la batteria già carica).
-- All'accensione da spento osserva la tensione per 3 minuti: se non vede segni di carica (tensione sopra 4,18 V o in salita) passa alla modalità risparmio.
+- **Gradino di tensione**: collegando il cavo la tensione della cella sale di colpo, staccandolo scende. Da sveglio il display la controlla ogni 0,5 s e reagisce in circa 2 secondi.
+- **Durante il deep sleep** la controlla il coprocessore ULP, sempre ogni 0,5 s, e risveglia il display appena vede il gradino: non serve premere un tasto. Richiede il core esp32 3.x (`POWER_ULP_PLUG_WAKE`).
+- **Linee dati USB** (`POWER_USB_DATA_DETECT`, core 3.x): da sveglio riconosce un PC, o un caricatore che unisce D+ e D-. Serve a cella carica, quando il gradino è troppo piccolo.
+- **Segni lenti**, se gli altri mancano: tensione tenuta a 4,18 V o in salita = USB; calo costante (20 mV in un'ora o 15 mV in 3 ore) = batteria. All'accensione da spento osserva la tensione per 3 minuti.
 
-È una stima: con la batteria già carica e l'USB collegata il display può restare in risparmio (si aggiorna comunque ogni 10 minuti, e appena il caricatore riparte torna sempre acceso), e dopo aver staccato l'USB con la batteria piena può servire circa un'ora per entrare in risparmio.
+Limite: con la cella già piena il caricatore quasi non lavora e il gradino non c'è. Se il caricatore o il cavo non hanno le linee dati, lo stacco può essere riconosciuto dopo un'ora o più, e un cavo collegato durante il sonno può non essere visto finché la carica non riparte. Per avere una risposta esatta anche in quel caso serve il partitore.
 
 **Con il partitore su GPIO 17 (consigliato)**: rilevamento esatto e immediato, e collegando l'USB il display si risveglia subito.
 
@@ -190,12 +198,12 @@ Il compromesso: un OTA a batteria non è istantaneo (serve il tasto o fino a un 
 Il display pubblica (retained) su `wdisplay/status` un JSON come questo, a ogni risveglio o ogni 5 minuti se sempre acceso:
 
 ```json
-{"fw":"1.1.0","batt_v":3.89,"batt_pct":62,"batt_present":true,"power":"battery","mode":"eco",
+{"fw":"1.2.0","batt_v":3.89,"batt_pct":64,"batt_present":true,"charging":false,"power":"battery","mode":"eco",
  "low_battery":false,"ota_window":false,"autonomy_h":1968,"autonomy_src":"estimated",
  "rssi":-58,"wakes":120,"next_wake_s":580,"uptime_s":3}
 ```
 
-`power` vale `battery`, `usb`, `usb_no_battery` o `unknown`; `mode` vale `eco` o `continuous`. Esempio per Home Assistant (`configuration.yaml`):
+`power` vale `battery`, `usb`, `usb_no_battery` o `unknown`; `mode` vale `eco` o `continuous`; `charge_step_mv` è il gradino di tensione misurato collegando il cavo (0 = mai misurato). Esempio per Home Assistant (`configuration.yaml`):
 
 ```yaml
 mqtt:
@@ -231,6 +239,8 @@ mqtt:
 | :--- | :--- | :--- |
 | `POWER_MODE_POLICY` | `0` | `0` automatica, `1` sempre acceso (come prima), `2` sempre in risparmio (anche con l'USB) |
 | `POWER_USB_SENSE_PIN` | `-1` | GPIO del partitore da VBUS, `-1` se non montato |
+| `POWER_ULP_PLUG_WAKE` | `1` | Risveglio immediato quando si collega il cavo durante il sonno (core 3.x) |
+| `POWER_USB_DATA_DETECT` | `1` | Riconosce il cavo anche dalle linee dati USB (core 3.x) |
 | `BATTERY_WAKE_INTERVAL_MIN` | `10` | Intervallo tra i risvegli a batteria |
 | `BATTERY_NIGHT_INTERVAL_MIN` | `30` | Intervallo di notte, `0` per disattivare |
 | `BATTERY_NIGHT_START_HOUR` / `END_HOUR` | `23` / `6` | Fascia notturna in ora locale |
@@ -242,6 +252,8 @@ mqtt:
 | `BATT_LOW_PCT` / `BATT_ALERT_PCT` | `20` / `10` | Soglie per diradare i risvegli e per l'avviso nell'header |
 | `BATT_CRITICAL_MV` | `3300` | Sotto questa tensione: Wi-Fi spento e schermata "Batteria esaurita" |
 | `BATT_CALIBRATION` | `1.000` | Correzione della lettura: tensione del multimetro / tensione mostrata |
+| `BATT_CHARGE_OFFSET_MV` | `180` | Tensione in più durante la carica, usata finché il display non l'ha misurata |
+| `BATT_CHARGE_MAX_PCT_H` | `50` | Velocità massima con cui sale la percentuale in carica (%/ora) |
 | `BATT_CAPACITY_MAH` | `3000` | Capacità della cella, per la stima dell'autonomia |
 | `POWER_SLEEP_CURRENT_UA` / `POWER_AWAKE_CURRENT_MA` / `POWER_CONTINUOUS_CURRENT_MA` | `500` / `90` / `38` | Correnti del modello di consumo |
 | `TREND_TEMP_STEADY_C_H` / `TREND_TEMP_FAST_C_H` | `0.5` / `2.0` | Soglie delle frecce della temperatura (°C/h) |
